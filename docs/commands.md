@@ -3,6 +3,9 @@
 File-based slash commands for every OMP session. agentbox mounts this directory
 read-only at `~/.omp/agent/commands`, which the **native** slash-command
 provider (priority 100) loads as the user command set.
+When the live profile has no such directory (git keeps no empty one), agentbox
+mounts an empty read-only directory there instead, so the path is never the
+project's writable state.
 
 Reference:
 [`reference/omp/slash-command-internals.md`](../reference/omp/slash-command-internals.md).

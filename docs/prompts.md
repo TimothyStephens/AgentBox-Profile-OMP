@@ -2,6 +2,9 @@
 
 Prompt templates for every OMP session. agentbox mounts this directory
 read-only at `~/.omp/agent/prompts`. It ships empty.
+When the live profile has no such directory (git keeps no empty one), agentbox
+mounts an empty read-only directory there instead, so the path is never the
+project's writable state.
 
 ## What the vendored reference establishes
 

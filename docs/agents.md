@@ -3,6 +3,9 @@
 Task-agent definitions for every OMP session. agentbox mounts this directory
 read-only at `~/.omp/agent/agents`, which OMP discovers as **user** agents
 (`~/.omp/agent/agents/*.md`).
+When the live profile has no such directory (git keeps no empty one), agentbox
+mounts an empty read-only directory there instead, so the path is never the
+project's writable state.
 
 Reference:
 [`reference/omp/task-agent-discovery.md`](../reference/omp/task-agent-discovery.md).

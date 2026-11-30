@@ -3,6 +3,9 @@
 Rule files for every OMP session. agentbox mounts this directory read-only at
 `~/.omp/agent/rules`, which the **native** rule provider (priority 100) loads as
 user rules: `<active-native-agent-dir>/rules/*.{md,mdc}`.
+When the live profile has no such directory (git keeps no empty one), agentbox
+mounts an empty read-only directory there instead, so the path is never the
+project's writable state.
 
 Reference:
 [`reference/omp/rulebook-matching-pipeline.md`](../reference/omp/rulebook-matching-pipeline.md).

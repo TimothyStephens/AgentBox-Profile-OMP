@@ -44,8 +44,9 @@ OMP (Oh My Pi) in agentbox. Only what differs from the sibling Claude profile:
   and are invoked the same way, e.g. `/skill:show-me`.
 - The subagent tool is `task`; its agent definitions live in `agents/`.
 - **Task subagents never see this file.** OMP drops every context file named
-  `AGENTS.md`, inherited or discovered. Anything a subagent must obey belongs
-  in `rules/`, which is OMP-only — and a rule needs `description`,
-  `alwaysApply: true` or a TTSR trigger, or it joins no bucket and is invisible.
+  `AGENTS.md`, inherited or discovered, so the hard rules above also ship as
+  `rules/working-rules.md` (`alwaysApply: true`), which reaches every agent.
+  Anything else a subagent must obey belongs in `rules/` too, and a rule needs
+  `description`, `alwaysApply: true` or a TTSR trigger, or it is invisible.
 - `prompts/` is OMP-only and ships empty: the vendored OMP docs do not specify
   its format (`docs/prompts.md`).

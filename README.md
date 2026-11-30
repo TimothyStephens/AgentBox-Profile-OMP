@@ -13,12 +13,12 @@ that clone except `./build.sh deploy`, run on the host.
 | --- | --- | --- |
 | `AGENTS.md` | folded into the session instructions | Standing rules for every session |
 | `skills/` | `~/.omp/agent/skills` (read-only) | Agent Skills only this profile has — [format](docs/skills.md). Empty but for `.gitkeep`: shared skills come from the `agentbox-skills` plugin |
-| `rules/` | `~/.omp/agent/rules` (read-only) | Rulebook / always-apply / TTSR rules — [format](docs/rules.md) |
+| `rules/` | `~/.omp/agent/rules` (read-only) | Rulebook / always-apply / TTSR rules — [format](docs/rules.md). `working-rules.md` carries the hard rules to task subagents, which never see `AGENTS.md` |
 | `prompts/` | `~/.omp/agent/prompts` (read-only) | Prompt templates — [format](docs/prompts.md); ships empty |
 | `agents/` | `~/.omp/agent/agents` (read-only) | Task-agent definitions — [format](docs/agents.md) |
 | `commands/` | `~/.omp/agent/commands` (read-only) | File-based slash commands — [format](docs/commands.md) |
 | `plugins.toml` | — | Plugins agentbox installs, pinned to commit shas |
-| `Containerfile` | — | Optional user image layer (neovim 0.10.4) |
+| `Containerfile` | — | Optional user image layer (neovim 0.12.6) |
 | `build.sh`, `tools/`, `tests/` | — | Build machinery; never shipped into a session |
 | `THIRD_PARTY.md` | — | Provenance for everything vendored |
 | `docs/` | — | Format reference for each load directory, one file per directory, plus `decisions.md` |
@@ -26,14 +26,18 @@ that clone except `./build.sh deploy`, run on the host.
 | `seed/` | copied to `~/.config/agentbox/omp/` | Keyless copies of what agentbox reads from there: `models.yml`, `config.yml`, `mcp.json`. `deploy` installs a missing one and never overwrites; `status` reports each |
 
 Those five directories are mounted read-only into **every OMP session in every
-project**. `ab session start --no-profile` skips all of it, plugins and the image layer
+project**; one the live profile lacks (git keeps no empty directory, so `prompts/`,
+`agents/` and `commands/` today) gets an empty read-only cover from agentbox instead,
+so no session can leave something there for the next. `ab session start --no-profile` skips all of it, plugins and the image layer
 included.
 
 agentbox reads OMP's own settings from `~/.config/agentbox/omp/`, beside the
 live profile, not from the profile: `models.yml` (the keyless model seed, from
 which each session's `models.yml` is generated for the providers that have a key
-file), `config.yml` and `mcp.json`. A session without them
-runs on OMP's defaults and says so. `seed/` in this repo is where a keyless copy
+file), `config.yml` and `mcp.json`. Without `models.yml` a session gets no model
+providers at all but the local model server (when `model_host` is set in
+agentbox.toml), and agentbox says so at start; without `config.yml` or `mcp.json`
+OMP runs on its own defaults for those. `seed/` in this repo is where a keyless copy
 of each lives: `./build.sh deploy` installs any whose live copy is missing (and
 never overwrites one that exists), `./build.sh status` reports each file as
 live = seed, differing, not live yet, live only, or MISSING, and `check` refuses
