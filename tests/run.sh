@@ -360,14 +360,14 @@ run_case "shared: no files over 1 MB in tracked paths — fail" fail \
 # --- .env*, *.pem, id_* are errors anywhere, .dev/ included ----------------
 
 run_case "shared: .env* is an error anywhere — pass" ok "" \
-	"printf 'x\n' > tools/envrc && printf 'x\n' > tools/dotenv.md"
+	"printf 'x\n' > tools/envrc && printf 'x\n' > tools/dotenv.md && printf 'x\n' > tools/.envrc"
 
 run_case "shared: .env* is an error anywhere — fail" fail \
-	"name matches '.env*'" \
+	"name matches '.env" \
 	"touch tools/.env.local"
 
 run_case "shared: .env* is an error in .dev — fail" fail \
-	".dev/docs/.env: name matches '.env*'" \
+	".dev/docs/.env: name matches '.env'" \
 	"mkdir -p .dev/docs && touch .dev/docs/.env"
 
 run_case "shared: *.pem is an error anywhere — pass" ok "" \
@@ -608,7 +608,7 @@ run_case "shared: Containerfile downloads are checksum-verified — fail" fail \
 	"printf 'RUN curl -fsSL -o /tmp/x https://example.invalid/x.tar.gz\n' >> Containerfile"
 
 run_case "shared: Containerfile downloads are checksum-verified — fail (ADD)" fail \
-	"download is not checksum-verified" \
+	"ADD fetches a URL" \
 	"printf 'ADD https://example.invalid/x.tar.gz /tmp/x\n' >> Containerfile"
 
 # Only RUN and ADD fetch: a URL in ENV or LABEL downloads nothing.
@@ -906,6 +906,143 @@ deploy_case "shared: build.sh install exits 3 when the ab on PATH is not agentbo
 # END shared deploy cases
 
 
+# --- shared: findings of 30 Nov (Containerfile, masked names, catalogs, seeds) ---
+
+run_case "shared: Containerfile FROM may name its stage — pass" ok '' \
+	'sed -i '"'"'2s/.*/FROM ${BASE} AS tools/'"'"' Containerfile'
+run_case "shared: Containerfile has one FROM — fail" fail 'more than one FROM' \
+	'printf '"'"'%s\n'"'"' '"'"'FROM ${BASE}'"'"' >> Containerfile'
+run_case "shared: Containerfile sets no PATH — fail" fail 'must not set PATH' \
+	'printf '"'"'%s\n'"'"' '"'"'ENV PATH=/opt/tool/bin:/usr/bin'"'"' >> Containerfile'
+run_case "shared: Containerfile sets no PATH — fail (ARG PATH)" fail 'must not set PATH' \
+	'printf '"'"'%s\n'"'"' '"'"'ARG PATH=/opt/tool/bin'"'"' >> Containerfile'
+run_case "shared: Containerfile sets no PATH — pass (another variable)" ok '' \
+	'printf '"'"'%s\n'"'"' '"'"'ENV MANPATH=/usr/local/man'"'"' >> Containerfile'
+run_case "shared: Containerfile downloads are checksum-verified — fail (digest only in a comment)" fail 'no sha256 digest' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN curl -fsSL -o /tmp/x https://example.invalid/x.tgz; \'"'"' '"'"'# echo 0000000000000000000000000000000000000000000000000000000000000001  /tmp/x | sha256sum -c -'"'"' '"'"'    true'"'"' >> Containerfile'
+run_case "shared: Containerfile downloads are checksum-verified — fail (never sha256sum -c)" fail 'never runs sha256sum -c' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN curl -fsSL -o /tmp/x https://example.invalid/x.tgz; echo 0000000000000000000000000000000000000000000000000000000000000001; sha256sum /tmp/x'"'"' >> Containerfile'
+run_case "shared: Containerfile downloads are checksum-verified — fail (one digest for two URLs)" fail 'one digest per download' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN curl -o /tmp/a https://example.invalid/a.tgz; curl -o /tmp/b https://example.invalid/b.tgz; printf '"'"'"'"'"'"'"'"'%s  /tmp/a\n'"'"'"'"'"'"'"'"' 0000000000000000000000000000000000000000000000000000000000000001 | sha256sum -c -'"'"' >> Containerfile'
+run_case "shared: Containerfile downloads are checksum-verified — pass (two URLs, two digests)" ok '' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN curl -o /tmp/a https://example.invalid/a.tgz; curl -o /tmp/b https://example.invalid/b.tgz; printf '"'"'"'"'"'"'"'"'%s  /tmp/a\n%s  /tmp/b\n'"'"'"'"'"'"'"'"' 0000000000000000000000000000000000000000000000000000000000000001 0000000000000000000000000000000000000000000000000000000000000002 | sha256sum --check -'"'"' >> Containerfile'
+run_case "shared: Containerfile downloads are checksum-verified — fail (URL from an ARG)" fail 'ARG/ENV variable TOOL_URL' \
+	'printf '"'"'%s\n'"'"' '"'"'ARG TOOL_URL=https://example.invalid/x.tgz'"'"' '"'"'RUN curl -o /tmp/x "$TOOL_URL"; echo '"'"'"'"'"'"'"'"'0000000000000000000000000000000000000000000000000000000000000001  /tmp/x'"'"'"'"'"'"'"'"' | sha256sum -c -'"'"' >> Containerfile'
+run_case "shared: Containerfile downloads are checksum-verified — fail (curl with no literal URL)" fail 'no URL check can see' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN curl -o /tmp/x "$SOMEWHERE"'"'"' >> Containerfile'
+run_case "shared: Containerfile downloads are checksum-verified — fail (piped into a shell)" fail 'pipes a download into a shell' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN curl -fsSL https://example.invalid/i.sh | sh; echo 0000000000000000000000000000000000000000000000000000000000000001 | sha256sum -c -'"'"' >> Containerfile'
+run_case "shared: Containerfile downloads are checksum-verified — fail (ADD of a URL)" fail 'ADD fetches a URL' \
+	'printf '"'"'%s\n'"'"' '"'"'ADD https://example.invalid/x.tgz /tmp/x'"'"' >> Containerfile'
+run_case "shared: Containerfile downloads are checksum-verified — fail (COPY --from an image)" fail '--from pulls another image' \
+	'printf '"'"'%s\n'"'"' '"'"'COPY --from=docker.io/library/busybox:latest /bin/busybox /usr/local/bin/busybox'"'"' >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (npm -g)" fail 'installs from a package registry' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN npm install -g some-tool'"'"' >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (pip)" fail 'installs from a package registry' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN pip install some-tool'"'"' >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (go install)" fail 'installs from a package registry' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN go install example.invalid/tool@latest'"'"' >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (cargo)" fail 'installs from a package registry' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN cargo install some-tool'"'"' >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (gem)" fail 'installs from a package registry' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN gem install some-tool'"'"' >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (npx)" fail 'installs from a package registry' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN npx some-tool --version'"'"' >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — pass (apt-get)" ok '' \
+	'printf '"'"'%s\n'"'"' '"'"'RUN apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*'"'"' >> Containerfile'
+run_case "shared: masked names are errors anywhere — fail (.netrc)" fail tools/.netrc \
+	': > tools/.netrc'
+run_case "shared: masked names are errors anywhere — fail (.pgpass)" fail tools/.pgpass \
+	': > tools/.pgpass'
+run_case "shared: masked names are errors anywhere — fail (prod.env)" fail tools/prod.env \
+	': > tools/prod.env'
+run_case "shared: masked names are errors anywhere — fail (cert.p12)" fail tools/cert.p12 \
+	': > tools/cert.p12'
+run_case "shared: masked names are errors anywhere — fail (cert.pfx)" fail tools/cert.pfx \
+	': > tools/cert.pfx'
+run_case "shared: masked names are errors anywhere — fail (store.jks)" fail tools/store.jks \
+	': > tools/store.jks'
+run_case "shared: masked names are errors anywhere — pass (.envrc, env.sample, netrc.md)" ok '' \
+	': > tools/.envrc && : > tools/env.sample && : > tools/netrc.md'
+run_case "shared: one marketplace has one source and ref — pass" ok '' \
+	'printf '"'"'%s\n'"'"' '"'"''"'"' '"'"'[[plugin]]'"'"' '"'"'id = "other@egm"'"'"' '"'"'marketplace = "egm"'"'"' '"'"'source = "google/elephant-goldfish-model"'"'"' '"'"'ref = "464db031e7dd1b9a79803ac8ea45f55c7c20c5bc"'"'"' >> plugins.toml'
+run_case "shared: one marketplace has one source and ref — fail" fail 'is declared at two different refs or sources' \
+	'printf '"'"'%s\n'"'"' '"'"''"'"' '"'"'[[plugin]]'"'"' '"'"'id = "other@egm"'"'"' '"'"'marketplace = "egm"'"'"' '"'"'source = "google/elephant-goldfish-model"'"'"' '"'"'ref = "89abcdef0123456789abcdef0123456789abcdef"'"'"' >> plugins.toml'
+run_case "shared: seed/ symlink — fail" fail 'is a symlink; deploy refuses it' \
+	'mkdir seed && printf x > ../host-file && ln -s ../../host-file seed/settings.json'
+run_case "shared: seed/ credential key anywhere on a line — fail (inline JSON)" fail 'looks like a credential' \
+	'mkdir seed && printf '"'"'%s\n'"'"' '"'"'{"servers": {"gh": {"headers": {"Authorization": "Bearer abc123"}}}}'"'"' > seed/mcp.json'
+run_case "shared: seed/ credential key anywhere on a line — fail (inline YAML)" fail 'looks like a credential' \
+	'mkdir seed && printf '"'"'%s\n'"'"' '"'"'mcp: {github: {token: ghp_realvalue}}'"'"' > seed/config.yml'
+run_case "shared: seed/ credential key anywhere on a line — fail (password, cookie)" fail 'looks like a credential' \
+	'mkdir seed && printf '"'"'%s\n'"'"' db: '"'"'  url: x  # db_password=hunter2'"'"' '"'"'  cookie: abc'"'"' > seed/config.yml'
+run_case "shared: seed/ credential key anywhere on a line — pass (author, auth mode, env reference)" ok '' \
+	'mkdir seed && printf '"'"'%s\n'"'"' '"'"'author: Tim'"'"' '"'"'auth: apiKey'"'"' '"'"'env: {GITHUB_TOKEN: "${GITHUB_TOKEN}", keepAlive: true}'"'"' > seed/config.yml'
+run_case "shared: seed/ models.yml follows the launcher's rules — pass" ok '' \
+	'mkdir seed && printf '"'"'%s\n'"'"' providers: '"'"'  llama-cpp:'"'"' '"'"'    baseUrl: http://192.0.2.2:8080/v1'"'"' '"'"'    headers: {X-Org: acme}'"'"' > seed/models.yml'
+run_case "shared: seed/ models.yml follows the launcher's rules — fail ($)" fail '`$` is not allowed in the model seed' \
+	'mkdir seed && printf '"'"'%s\n'"'"' providers: '"'"'  openai:'"'"' '"'"'    headers:'"'"' '"'"'      X-Org: ${ORG}'"'"' > seed/models.yml'
+run_case "shared: seed/ models.yml follows the launcher's rules — fail (!command)" fail '`!command` values are not allowed' \
+	'mkdir seed && printf '"'"'%s\n'"'"' providers: '"'"'  openai:'"'"' '"'"'    headers:'"'"' '"'"'      X-Org: "!cat /etc/hostname"'"'"' > seed/models.yml'
+run_case "shared: seed/ models.yml follows the launcher's rules — fail (credential header)" fail 'header '"'"'X-Session'"'"' looks like a credential' \
+	'mkdir seed && printf '"'"'%s\n'"'"' providers: '"'"'  openai:'"'"' '"'"'    headers:'"'"' '"'"'      X-Org: acme'"'"' '"'"'      X-Session: abc'"'"' > seed/models.yml'
+run_case "shared: seed/ models.yml follows the launcher's rules — fail (credential header, flow)" fail 'header '"'"'Cookie'"'"' looks like a credential' \
+	'mkdir seed && printf '"'"'%s\n'"'"' providers: '"'"'  openai:'"'"' '"'"'    headers: {Cookie: abc}'"'"' > seed/models.yml'
+run_case "shared: seed/ models.yml follows the launcher's rules — fail (baseUrl credentials)" fail 'carries credentials' \
+	'mkdir seed && printf '"'"'%s\n'"'"' providers: '"'"'  openai:'"'"' '"'"'    baseUrl: https://u:p@api.example.invalid/v1'"'"' > seed/models.yml'
+run_case "shared: seed/ models.yml follows the launcher's rules — fail (baseUrl query)" fail 'has a query or fragment' \
+	'mkdir seed && printf '"'"'%s\n'"'"' providers: '"'"'  openai:'"'"' '"'"'    baseUrl: https://api.example.invalid/v1?org=x'"'"' > seed/models.yml'
+
+
+# --- findings of 30 Nov: cases that did not bite before ----------------------
+
+run_case "omp: skill name required — fail" fail \
+	"skills/good-skill/SKILL.md: frontmatter is missing required key 'name'" \
+	"printf -- '---\ndescription: No name.\n---\n\nBody.\n' > skills/good-skill/SKILL.md"
+
+run_case "omp: skill name without '/' — fail" fail \
+	"frontmatter 'name' may not contain '/'" \
+	"sed -i 's|^name: .*|name: tools/good-skill|' skills/good-skill/SKILL.md"
+
+run_case "omp: frontmatter parse error — fail (indented line)" fail \
+	"frontmatter does not parse: unexpected indentation" \
+	"printf -- '---\nname: good-skill\n  stray: indented\ndescription: x\n---\n\nBody.\n' > skills/good-skill/SKILL.md"
+
+run_case "omp: frontmatter parse error — fail (duplicate key)" fail \
+	"frontmatter does not parse: duplicate frontmatter key 'name'" \
+	"printf -- '---\nname: good-skill\nname: good-skill\ndescription: x\n---\n\nBody.\n' > skills/good-skill/SKILL.md"
+
+run_case "omp: frontmatter parse error — fail (unterminated quote)" fail \
+	"frontmatter does not parse: unterminated quoted value" \
+	"printf -- '---\nname: good-skill\ndescription: \"open\n---\n\nBody.\n' > skills/good-skill/SKILL.md"
+
+run_case "omp: frontmatter parse error — fail (not key: value)" fail \
+	"is not 'key: value'" \
+	"printf -- '---\nname: good-skill\njust words\ndescription: x\n---\n\nBody.\n' > skills/good-skill/SKILL.md"
+
+run_case "omp: skill enabled: false warns — fail" warn \
+	"'enabled: false' — this skill is not discovered" \
+	"printf -- '---\nname: good-skill\ndescription: Off.\nenabled: false\n---\n\nBody.\n' > skills/good-skill/SKILL.md"
+
+run_case "omp: rule enabled: false warns — fail" warn \
+	"'enabled: false' — this rule is excluded" \
+	"printf -- '---\ndescription: Off.\nenabled: false\n---\n\nBody.\n' > rules/example.md"
+
+run_case "omp: [[repo]] name is not a [[plugin]] marketplace — fail" fail \
+	"repo 'egm': name is also the marketplace of a [[plugin]] entry" \
+	"printf '\n[[repo]]\nname = \"egm\"\nurl = \"https://github.com/x/y.git\"\nref = \"0123456789abcdef0123456789abcdef01234567\"\n' >> plugins.toml"
+
+# Task subagents never see AGENTS.md (reference/omp/system-prompt-customization.md), so the hard rules ride in an
+# always-apply rule too; the two copies must not drift.
+hard_rules() { sed -n '/^## Hard rules/,/^$/p' "$1" | sed '/^$/d'; }
+if [[ -f "$REPO_DIR/rules/working-rules.md" ]] && grep -qx 'alwaysApply: true' "$REPO_DIR/rules/working-rules.md" \
+	&& [[ "$(hard_rules "$REPO_DIR/rules/working-rules.md")" == "$(hard_rules "$REPO_DIR/AGENTS.md")" ]]; then
+	pass "omp: rules/working-rules.md carries AGENTS.md's hard rules, always applied — pass"
+else
+	fail "omp: rules/working-rules.md carries AGENTS.md's hard rules, always applied — pass" \
+		"rules/working-rules.md is missing, not alwaysApply: true, or its hard rules differ from AGENTS.md's"
+fi
+
 # --- the parity promise ------------------------------------------------------
 # Every "shared:" label in this file exists in the sibling repo's run.sh, compared without a trailing
 # "(detail)". This run checks this file against the sibling; the sibling's own run checks the other way.
@@ -929,6 +1066,41 @@ $(printf '%s\n' "${missing[@]}")"
 	fi
 }
 sibling_labels
+
+report_ok() { pass "$1"; }
+report_bad() { fail "$1" "$2"; }
+# The shared files themselves, against the sibling checkout: build.sh but for its per-profile settings, the
+# shared rules block of tools/check.py, the shared deploy cases above, the Containerfile from `ARG BASE` on, and
+# the shared core block of the instruction file.
+shared_parts_match() {
+  local sib_dir mine theirs part
+  sib_dir="$(cd -- "$(dirname -- "$SIBLING")/.." 2>/dev/null && pwd)"
+  if [[ -z "$sib_dir" || ! -f "$SIBLING" ]]; then
+    printf '  skip shared: shared files match the sibling repo — pass (no sibling checkout)\n'
+    return 0
+  fi
+  local -a diffs=()
+  build_core() { sed -e '2d' -e '/^PROFILE=/d' -e '/^LIVE=/d' -e '/^SEEDS=/d' "$1"; }
+  between() { sed -n "/$2/,/$3/p" "$1"; }
+  [[ "$(build_core "$REPO_ROOT/build.sh")" == "$(build_core "$sib_dir/build.sh")" ]] || diffs+=("build.sh")
+  [[ "$(between "$REPO_ROOT/tools/check.py" '==== BEGIN shared rules' '==== END shared rules')" == \
+     "$(between "$sib_dir/tools/check.py" '==== BEGIN shared rules' '==== END shared rules')" ]] || diffs+=("tools/check.py shared rules")
+  [[ "$(between "$REPO_ROOT/tests/run.sh" '^# BEGIN shared deploy cases' '^# END shared deploy cases' | tr -d ' \t')" == \
+     "$(between "$sib_dir/tests/run.sh" '^# BEGIN shared deploy cases' '^# END shared deploy cases' | tr -d ' \t')" ]] \
+    || diffs+=("tests/run.sh shared deploy cases")
+  [[ "$(sed -n '/^ARG BASE/,$p' "$REPO_ROOT/Containerfile")" == "$(sed -n '/^ARG BASE/,$p' "$sib_dir/Containerfile")" ]] \
+    || diffs+=("Containerfile")
+  mine="$(ls "$REPO_ROOT"/CLAUDE.md "$REPO_ROOT"/AGENTS.md 2>/dev/null | head -1)"
+  theirs="$(ls "$sib_dir"/CLAUDE.md "$sib_dir"/AGENTS.md 2>/dev/null | head -1)"
+  [[ "$(between "$mine" '^<!-- BEGIN shared core' '^<!-- END shared core' | sed 1d)" == \
+     "$(between "$theirs" '^<!-- BEGIN shared core' '^<!-- END shared core' | sed 1d)" ]] || diffs+=("shared core of the instruction file")
+  if (( ${#diffs[@]} == 0 )); then
+    report_ok "shared: shared files match the sibling repo — pass"
+  else
+    report_bad "shared: shared files match the sibling repo — pass" "differ from $sib_dir: ${diffs[*]}"
+  fi
+}
+shared_parts_match
 
 # --- summary ----------------------------------------------------------------
 

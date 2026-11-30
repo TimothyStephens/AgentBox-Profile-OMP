@@ -1,5 +1,53 @@
 # Decisions
 
+## 2026-11-30: the hard rules reach task subagents; the docs say what is mounted where
+
+- What: `rules/working-rules.md` (`alwaysApply: true`) carries the hard rules of AGENTS.md, which OMP task
+  subagents never see (reference/omp/system-prompt-customization.md); `tests/run.sh` fails when the two
+  copies differ. README and docs/*.md say that a load directory the live profile lacks gets agentbox's
+  empty read-only cover, and that without `models.yml` a session has no providers but the local model
+  server (it said "OMP's defaults"). "Don't push unless asked" is for agents; the workflow pushes before
+  deploying.
+- Why: review of 30 Nov.
+
+## 2026-11-30: `check` holds the Containerfile, plugins.toml, seeds and secret names to the launcher's rules
+
+- What: the rules shared by the three profile repos now live in one block of `tools/check.py`, marked
+  `BEGIN/END shared rules`, byte-identical in all three; `tests/run.sh` compares it, `build.sh` (but for
+  its settings), the shared deploy cases, the `Containerfile` and the instruction file's shared core
+  with the sibling checkout. New or changed rules:
+  - Containerfile: exactly one FROM (the launcher refuses more); `FROM ${BASE} AS <name>` and `FROM $BASE`
+    are accepted, as the launcher accepts them (the Claude checker refused `AS`); no `ENV`/`ARG PATH`
+    (the launcher's image verify refuses a changed PATH); comment lines are dropped inside continuations
+    too, as the builders drop them, so a commented-out `sha256sum -c` no longer counts. "Checksum-
+    verified" now means: one sha256 digest per distinct URL in the RUN, and `sha256sum -c`/`--check`
+    (or `shasum -a 256 -c`) actually run; no download through an ARG/ENV variable holding a URL; no curl or
+    wget without a literal URL; no download piped into a shell; no ADD of a URL and no `COPY/ADD --from`
+    (another image, unpinned).
+  - Refused package-manager installs: `npm install -g`, `npx`/`bunx`/`pnpx`, `yarn global add`,
+    `pnpm/bun add -g`, `pip install` (and `python -m pip`), `pipx`/`uv tool`/`uv pip install`,
+    `go install`/`go get`, `cargo install`, `gem install`: none of them is covered by a digest here.
+    Allowed: `apt-get`/`apt`/`apk`. They verify the distribution's signed index, which the base image
+    already trusts, and pinning a Debian version would only make the build fail when the mirror drops it.
+  - plugins.toml: the launcher's `_check_unique` (one marketplace is one clone: one source at one ref;
+    a `[[repo]]` must not be named like a `[[plugin]]` marketplace).
+  - Secret names: built from the launcher's `mounts.MASK_FILES` (`.env`, `.env.*`, `*.env`, `.netrc`,
+    `.pgpass`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`) plus `id_*`, matched case-sensitively as the
+    launcher's mask is; `.envrc` now passes in all three (it failed in OMP and Pi). The launcher's
+    exemptions (`.env.example`, `.env.dev`, ...) are not taken over: a profile has no use for them.
+  - Seeds: a credential-like key (`key`, `token`, `secret`, `passw`, `auth` but not `author`, `cookie`)
+    is found anywhere on a line, inline JSON and YAML flow mappings included; an empty, `none`/`null`,
+    boolean, numeric, nested or `$VAR` value is not a credential, nor is a short word under `auth` (OMP's
+    `auth: apiKey` names a method). A symlink in `seed/` is an error. `models.yml` is held to the
+    launcher's `build_models` refusals: any `$`, a `!command` value, a credential-like header name (the
+    launcher's SECRET_HEADER), a baseUrl with credentials, a query or a fragment.
+  - The 150-line warning counts lines with `splitlines()` in all three (OMP and Pi counted one too many).
+  - Containerfile: neovim 0.12.6 (0.10.4 lacks Vim's zip.vim/tar.vim path-traversal fixes, CVE-2025-53905
+    and CVE-2025-53906), sha256 as GitHub publishes it for the release asset; the Claude file now has the
+    same form as the others (`/usr/local`, no symlink under `/opt`).
+- Why: review of 30 Nov: several rules passed what the launcher refuses, and "checksum-verified" accepted
+  a digest that was never checked.
+
 ## 2026-11-30: `deploy` installs exactly this repo's checked, pushed HEAD (review of 30 Nov)
 
 - What: `build.sh` (the same script in the three profile repos) changed:

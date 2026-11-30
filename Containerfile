@@ -2,11 +2,11 @@
 #
 # agentbox builds this with `ab image build omp` and passes the current
 # agentbox-omp tag as BASE, so this file must start with `ARG BASE` followed by
-# `FROM ${BASE}` and must not set USER, ENTRYPOINT or CMD — the base image owns
-# all three. `ab session start --no-profile` skips this layer.
+# `FROM ${BASE}` and must not set USER, ENTRYPOINT, CMD or PATH — the base image
+# owns them. `ab session start --no-profile` skips this layer.
 #
-# As in the sibling Claude profile repo, this file holds neovim 0.10.4 with a
-# sha256 check, EDITOR and VISUAL, and nothing else. It extracts into /usr/local so nvim lands on the
+# As in the sibling Claude profile repo, this file holds neovim with a sha256
+# check, EDITOR and VISUAL, and nothing else. It extracts into /usr/local so nvim lands on the
 # default PATH without an ENV PATH line.
 #
 # EDITOR/VISUAL are what OMP's external-editor key (`app.editor.external`,
@@ -16,12 +16,14 @@
 ARG BASE
 FROM ${BASE}
 
-# The URL and the sha256 stay literal in this RUN so `./build.sh check` can see
-# that the one download in this file is covered by the one checksum. The digest
-# was verified against the published artifact on 2026-11-03.
+# neovim 0.12.6: 0.10.x lacks Vim's zip.vim/tar.vim path-traversal fixes (CVE-2025-53905, CVE-2025-53906).
+# The URL and the sha256 stay literal in this RUN so `./build.sh check` can see that the one download is
+# covered by the one checksum. The digest is the one GitHub publishes for the release asset
+# (api.github.com/repos/neovim/neovim/releases/tags/v0.12.6, asset nvim-linux-x86_64.tar.gz), checked
+# against a download on 2026-11-30.
 RUN set -eux; \
-    url='https://github.com/neovim/neovim/releases/download/v0.10.4/nvim-linux-x86_64.tar.gz'; \
-    sha256='95aaa8e89473f5421114f2787c13ae0ec6e11ebbd1a13a1bd6fcf63420f8073f'; \
+    url='https://github.com/neovim/neovim/releases/download/v0.12.6/nvim-linux-x86_64.tar.gz'; \
+    sha256='474430d53e6264f6d6dd18db42d6dc9df3a1b56ca9e88a325bbf860e1a811d87'; \
     tmp="$(mktemp -d)"; \
     curl -fsSL --retry 3 --retry-delay 2 -o "$tmp/nvim.tar.gz" "$url"; \
     printf '%s  %s\n' "$sha256" "$tmp/nvim.tar.gz" | sha256sum -c -; \

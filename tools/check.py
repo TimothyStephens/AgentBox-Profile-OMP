@@ -134,10 +134,264 @@ INTERRUPT_MODES = {"never", "prose-only", "tool-only", "always"}
 MAX_FILE_BYTES = 1024 * 1024
 AGENTS_MD_WARN_LINES = 150
 
-# The names agentbox masks in a session: a file of that name here would read as empty there, and is a key
-# sitting in the grant here. A path component named secrets/ is masked whole, so the directory is an error.
-SECRET_PATTERNS = (".env*", "*.pem", "*.key", "id_*")
+# Secret-shaped file names (SECRET_PATTERNS, SECRETS_NAME) come from the shared block below.
+
+
+# ==== BEGIN shared rules: identical in the three profile repos' tools/check.py (tests/run.sh compares them) ====
+# Each function reports through rep.error(rel, problem) / rep.warn(rel, problem) with `rel` a string, which both
+# Report classes accept. The rules are agentbox's own, so `check` fails where the launcher would.
+
+import fnmatch as _fnmatch
+from urllib.parse import urlsplit as _urlsplit
+
+# agentbox's mounts.MASK_FILES: the names a session masks, so a file of that name reads as empty there and is a
+# key sitting in the grant here. id_* (ssh keys) on top. A path component named secrets is masked whole. None of
+# the launcher's exemptions (.env.example and friends) apply: a profile has no use for them.
+MASK_FILES = (".env", ".env.*", "*.env", ".netrc", ".pgpass", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks")
+SECRET_PATTERNS = MASK_FILES + ("id_*",)
 SECRETS_NAME = "secrets"
+
+
+def secret_pattern(name: str) -> str | None:
+    """The SECRET_PATTERNS entry `name` matches (case-sensitive, as the launcher's mask is), or None."""
+    return next((p for p in SECRET_PATTERNS if _fnmatch.fnmatchcase(name, p)), None)
+
+
+# --- Containerfile -----------------------------------------------------------
+
+def containerfile_instructions(text: str) -> list[tuple[int, str]]:
+    """(1-based start line, instruction) with continuations joined. A comment line is dropped wherever it is,
+    inside a continuation too, as the builders and the launcher (profile.py _directives) drop it: text in one
+    must not count as a checksum verification that never runs."""
+    out: list[tuple[int, str]] = []
+    buf: list[str] = []
+    start = 0
+    for number, raw in enumerate(text.splitlines(), start=1):
+        if raw.lstrip().startswith("#"):
+            continue
+        line = raw.rstrip()
+        if not buf:
+            if not line.strip():
+                continue
+            start = number
+        if line.endswith("\\"):
+            buf.append(line[:-1].strip())
+            continue
+        buf.append(line.strip())
+        joined = " ".join(p for p in buf if p).strip()
+        if joined:
+            out.append((start, joined))
+        buf = []
+    if buf and " ".join(buf).strip():
+        out.append((start, " ".join(p for p in buf if p).strip()))
+    return out
+
+
+_URL = re.compile(r"""(?:https?|ftp)://[^\s'"`;)|&<>]+""")
+_SHA256 = re.compile(r"\b[0-9a-f]{64}\b")
+_VERIFY = re.compile(r"\bsha256sum\s+(?:-[a-z]*c[a-z]*|--check)\b|\bshasum\s+-a\s*256\s+(?:-[a-z]*c[a-z]*|--check)\b")
+_FETCH_TOOL = re.compile(r"\b(?:curl|wget)\b")
+_PIPE_TO_SHELL = re.compile(r"\b(?:curl|wget)\b[^;&]*\|\s*(?:sudo\s+)?(?:ba|da|z|k)?sh\b")
+# Installs from a registry no digest in this file covers. apt-get/apt/apk are allowed: they verify the
+# distribution's signed index, which the base image already trusts (docs/decisions.md, 30 Nov 2026).
+_PACKAGE_INSTALLS = (
+    (re.compile(r"\bnpm\s+(?:install|i|add)\b[^;&|]*\s(?:-g|--global)\b"), "npm install -g"),
+    (re.compile(r"\b(?:npx|bunx|pnpx)\b"), "npx"),
+    (re.compile(r"\byarn\s+global\s+add\b"), "yarn global add"),
+    (re.compile(r"\b(?:pnpm|bun)\s+(?:add|install|i)\b[^;&|]*\s(?:-g|--global)\b"), "pnpm/bun add -g"),
+    (re.compile(r"\b(?:pip3?|python3?\s+-m\s+pip)\s+install\b"), "pip install"),
+    (re.compile(r"\b(?:pipx|uv\s+tool|uv\s+pip)\s+install\b"), "pipx/uv install"),
+    (re.compile(r"\bgo\s+(?:install|get)\b"), "go install"),
+    (re.compile(r"\bcargo\s+install\b"), "cargo install"),
+    (re.compile(r"\bgem\s+install\b"), "gem install"),
+)
+_FROM = re.compile(r"FROM\s+(?:\$\{BASE\}|\$BASE)(?:\s+(?:AS|as)\s+\S+)?")
+
+
+def check_containerfile_rules(text: str, rel: str, rep, tag: str) -> None:
+    """The launcher's contract (profile.py check_user_containerfile, userimage.verify) and this repo's own:
+    `ARG BASE`, then the one FROM, of ${BASE}; no USER, ENTRYPOINT, CMD or PATH; and every download pinned by a
+    sha256 that `sha256sum -c` checks."""
+    instructions = containerfile_instructions(text)
+    if not instructions:
+        rep.error(rel, "has no instructions")
+        return
+    # Case-sensitive, as the launcher is: `ARG base` declares an argument FROM ${BASE} never reads.
+    if not re.fullmatch(r"ARG\s+BASE", instructions[0][1]):
+        rep.error(rel, f"line {instructions[0][0]}: first instruction must be 'ARG BASE' (ab passes the current {tag} tag)")
+    if len(instructions) < 2 or not _FROM.fullmatch(instructions[1][1]):
+        where = f"line {instructions[1][0]}: " if len(instructions) > 1 else ""
+        rep.error(rel, f"{where}second instruction must be 'FROM ${{BASE}}'")
+    froms = [n for n, ins in instructions if ins.split(None, 1)[0].upper() == "FROM"]
+    if len(froms) > 1:
+        rep.error(rel, f"line {froms[1]}: more than one FROM; the launcher builds one stage on ${{BASE}} and refuses "
+                       "the rest")
+
+    url_vars: set[str] = set()
+    for number, ins in instructions:
+        verb, _, rest = ins.partition(" ")
+        verb = verb.upper()
+        rest = rest.strip()
+        if verb in ("USER", "ENTRYPOINT", "CMD"):
+            rep.error(rel, f"line {number}: must not set {verb} (the agentbox base image owns it)")
+        if verb in ("ENV", "ARG"):
+            if re.search(r"(?:^|\s)PATH(?:=|\s|$)", rest):
+                rep.error(rel, f"line {number}: must not set PATH ({verb} PATH); agentbox refuses an image whose "
+                               "PATH differs from its base, so install into /usr/local instead")
+            for match in re.finditer(r"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)(?:=|\s+)\S*(?:https?|ftp)://", rest):
+                url_vars.add(match.group(1))
+        if verb in ("ADD", "COPY") and re.search(r"(?:^|\s)--from[=\s]", rest):
+            rep.error(rel, f"line {number}: {verb} --from pulls another image, which no checksum here pins")
+        if verb == "ADD" and (_URL.search(rest) or re.search(r"\bgit@", rest)):
+            rep.error(rel, f"line {number}: ADD fetches a URL that is not checksum-verified; download it in a RUN "
+                           "and check it with sha256sum -c")
+        if verb not in ("RUN", "ADD"):
+            continue
+        for name in sorted(url_vars):
+            if re.search(r"\$(?:\{%s\}|%s\b)" % (name, name), rest):
+                rep.error(rel, f"line {number}: downloads from the ARG/ENV variable {name}; keep the URL literal in "
+                               "the RUN, beside its sha256, so check can see what is fetched")
+        if verb != "RUN":
+            continue
+        urls = sorted(set(_URL.findall(rest)))
+        digests = set(_SHA256.findall(rest))
+        if _PIPE_TO_SHELL.search(rest):
+            rep.error(rel, f"line {number}: pipes a download into a shell; download to a file and sha256sum -c it")
+        if urls:
+            if not digests:
+                rep.error(rel, f"line {number}: download is not checksum-verified ({urls[0]}): no sha256 digest")
+            elif len(digests) < len(urls):
+                rep.error(rel, f"line {number}: download is not checksum-verified: {len(urls)} URLs but "
+                               f"{len(digests)} sha256 digest(s); one digest per download")
+            if not _VERIFY.search(rest):
+                rep.error(rel, f"line {number}: download is not checksum-verified ({urls[0]}): never runs "
+                               "sha256sum -c (or --check)")
+        elif _FETCH_TOOL.search(rest) and not url_vars.intersection(re.findall(r"\$\{?([A-Za-z_]\w*)", rest)):
+            rep.error(rel, f"line {number}: runs curl or wget with no URL check can see; keep the URL literal "
+                           "in the RUN, beside its sha256")
+        for pattern, what in _PACKAGE_INSTALLS:
+            if pattern.search(rest):
+                rep.error(rel, f"line {number}: installs from a package registry ({what}) that no checksum here "
+                               "covers; download a release asset and sha256sum -c it instead")
+
+
+# --- plugins.toml ------------------------------------------------------------
+
+def check_plugin_catalogs(data: dict, rel: str, rep) -> None:
+    """The launcher's plugins.py _check_unique: one marketplace is one clone, so one source at one ref; and a
+    [[repo]] named like a [[plugin]]'s marketplace would be cloned to the same .agentbox/sources/<name>."""
+    plugins = data.get("plugin", [])
+    plugins = [p for p in plugins if isinstance(p, dict)] if isinstance(plugins, list) else []
+    catalogs: dict[str, tuple[str, str, str]] = {}
+    for p in plugins:
+        mk, src, ref, pid = (p.get(k) for k in ("marketplace", "source", "ref", "id"))
+        if not all(isinstance(v, str) and v for v in (mk, src, ref)):
+            continue
+        first = catalogs.setdefault(mk, (str(pid), src, ref))
+        if (first[1], first[2]) != (src, ref):
+            rep.error(rel, f"plugin '{pid}': marketplace '{mk}' is declared at two different refs or sources "
+                           f"({first[1]}@{first[2][:12]} for {first[0]}, {src}@{ref[:12]}); one catalog has one "
+                           "source and commit")
+    repos = data.get("repo", [])
+    for r in repos if isinstance(repos, list) else []:
+        name = r.get("name") if isinstance(r, dict) else None
+        if isinstance(name, str) and name in catalogs:
+            rep.error(rel, f"repo '{name}': name is also the marketplace of a [[plugin]] entry; both would be "
+                           f"cloned to .agentbox/sources/{name}")
+
+
+# --- seed/ -------------------------------------------------------------------
+
+# A credential-like key anywhere on a line, in YAML, JSON or key=value form, flow mappings included:
+# `apiKey: sk-...`, `{"token": "..."}`, `password = ...`, `X-Auth-Cookie: ...`. "author" is not "auth".
+CREDENTIAL_PAIR = re.compile(
+    r"""(?:^|(?<=[\s{,\[]))(?P<q>["']?)(?P<key>[A-Za-z0-9_.-]*(?:key|token|secret|passw|auth(?!ors?(?![A-Za-z]))|cookie)"""
+    r"""[A-Za-z0-9_.-]*)(?P=q)\s*[:=]\s*(?P<value>"[^"]*"|'[^']*'|[^\s,}\]#]*)""",
+    re.IGNORECASE)
+# Values that hold no secret: empty (a nested mapping follows), a placeholder, a scalar of another type, a
+# nested structure (its own keys are scanned), or an environment reference agentbox expands.
+_NOT_A_SECRET = re.compile(r"^(?:|none|null|~|true|false|-?\d+(?:\.\d+)?|[{\[].*|\$\{?[A-Za-z_]\w*\}?)$", re.I)
+# OMP's provider field `auth` names an auth method (`auth: apiKey`), not a secret: a short word there passes.
+_AUTH_MODE = re.compile(r"^[A-Za-z][A-Za-z-]{0,31}$")
+# The launcher's adapters/omp.py SECRET_HEADER: a header name it refuses in the model seed.
+SECRET_HEADER = re.compile(r"auth|key|token|secret|cookie|session", re.I)
+
+
+def _strip_comment(line: str) -> str:
+    if line.lstrip().startswith("#"):
+        return ""
+    cut = line.find(" #")
+    return line[:cut] if cut != -1 else line
+
+
+def check_seed_text(name: str, text: str, rel: str, rep) -> None:
+    """Seeds are keyless: they are mounted or copied into every session, where the agent can read them."""
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = _strip_comment(raw)
+        for m in CREDENTIAL_PAIR.finditer(line):
+            key, value = m.group("key"), m.group("value").strip("\"'")
+            if name == "models.yml" and key.lower() == "apikey":
+                rep.error(rel, f"line {n}: `apiKey` is refused in the model seed by agentbox itself; remove "
+                               "it, keys live in ~/.config/agentbox/keys/ (`ab keys set <provider>`)")
+                continue
+            if _NOT_A_SECRET.match(value.strip()):
+                continue
+            if key.lower() == "auth" and _AUTH_MODE.match(value):
+                continue
+            rep.error(rel, f"line {n} looks like a credential ({key}: ...); seeds are keyless, keys go "
+                           "through `ab keys set <provider>`")
+    if name == "models.yml":
+        check_models_seed(text, rel, rep)
+
+
+def check_models_seed(text: str, rel: str, rep) -> None:
+    """The launcher's build_models refusals (adapters/omp.py), so a seed it would refuse fails here: any `$`
+    (an environment expansion, such as another provider's key), a `!command` value, a credential-like header
+    name, and a baseUrl that is not plain http(s)://host[:port]/path."""
+    header_indent = None
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = _strip_comment(raw)
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        if "$" in line:
+            rep.error(rel, f"line {n}: `$` is not allowed in the model seed (it would expand an environment "
+                           "variable, such as another provider's key); agentbox adds the key references")
+        if re.search(r"""(?:^\s*-\s*|[:\[,{]\s*)["']?!""", line):
+            rep.error(rel, f"line {n}: `!command` values are not allowed in the model seed")
+        names: list[str] = []
+        if header_indent is not None and indent > header_indent:
+            m = re.match(r"""\s*(?:-\s*)?["']?([^"':]+?)["']?\s*:""", line)
+            if m:
+                names.append(m.group(1))
+        else:
+            header_indent = None
+        m = re.match(r"""^(\s*)["']?headers["']?\s*:\s*(.*)$""", line)
+        if m:
+            if m.group(2).strip().startswith("{"):
+                names += re.findall(r"""["']?([^"':,{}\s]+)["']?\s*:""", m.group(2))
+            elif not m.group(2).strip():
+                header_indent = len(m.group(1))
+        for h in names:
+            if SECRET_HEADER.search(h):
+                rep.error(rel, f"line {n}: header {h!r} looks like a credential; use `ab keys set <provider>`")
+        for url in re.findall(r"""baseUrl["']?\s*:\s*["']?([^"'\s,}]+)""", line):
+            try:
+                parts = _urlsplit(url)
+                host = parts.hostname
+                parts.port
+            except ValueError:
+                rep.error(rel, f"line {n}: bad baseUrl {url!r}")
+                continue
+            if parts.scheme not in ("http", "https") or not host:
+                rep.error(rel, f"line {n}: baseUrl {url!r} must be http(s)://host/...")
+            elif parts.username is not None or parts.password is not None:
+                rep.error(rel, f"line {n}: baseUrl {url!r} carries credentials; keys live only in "
+                               "~/.config/agentbox/keys/ (`ab keys set`)")
+            elif parts.query or parts.fragment:
+                rep.error(rel, f"line {n}: baseUrl {url!r} has a query or fragment; a base URL is "
+                               "scheme://host[:port]/path only")
+# ==== END shared rules ====
 
 
 # --- reporting --------------------------------------------------------------
@@ -418,7 +672,7 @@ def check_top_level(root: Path, rep: Report) -> None:
     if not agents_md.is_file():
         rep.error("AGENTS.md", "missing (agentbox folds it into every session's instructions)")
     else:
-        lines = agents_md.read_text(encoding="utf-8", errors="replace").count("\n") + 1
+        lines = len(agents_md.read_text(encoding="utf-8", errors="replace").splitlines())
         if lines > AGENTS_MD_WARN_LINES:
             rep.warn("AGENTS.md", f"{lines} lines, over {AGENTS_MD_WARN_LINES}: it rides on every request")
 
@@ -677,6 +931,7 @@ def check_plugins(root: Path, rep: Report) -> None:
             rep.error(rel, f"unknown section [[{key}]] (only [[plugin]], [[npm]] and [[repo]] tables are read)")
 
     _check_npm_and_repo(data, rel, rep)
+    check_plugin_catalogs(data, rel, rep)
 
     entries = data.get("plugin", [])
     if not isinstance(entries, list):
@@ -736,28 +991,6 @@ def check_plugins(root: Path, rep: Report) -> None:
             rep.error(rel, f"{label}: ref '{ref}' must be a 40-character lowercase commit sha, not a branch or tag")
 
 
-def _containerfile_instructions(text: str) -> list[tuple[int, str]]:
-    """Comment-stripped logical instructions as (1-based line number, text)."""
-    instructions: list[tuple[int, str]] = []
-    pending: list[str] = []
-    start = 0
-    for number, line in enumerate(text.split("\n"), start=1):
-        stripped = line.strip()
-        if not pending and (not stripped or stripped.startswith("#")):
-            continue
-        if not pending:
-            start = number
-        if stripped.endswith("\\"):
-            pending.append(stripped[:-1])
-            continue
-        pending.append(stripped)
-        instructions.append((start, " ".join(pending).strip()))
-        pending = []
-    if pending:
-        instructions.append((start, " ".join(pending).strip()))
-    return instructions
-
-
 def check_containerfile(root: Path, rep: Report) -> None:
     """The agentbox contract: start `ARG BASE` then `FROM ${BASE}` (ab passes
     the current agentbox-omp tag), no USER/ENTRYPOINT/CMD, and every download
@@ -767,39 +1000,7 @@ def check_containerfile(root: Path, rep: Report) -> None:
     if not path.is_file():
         return  # optional
     text = path.read_text(encoding="utf-8", errors="replace")
-    instructions = _containerfile_instructions(text)
-    if not instructions:
-        rep.error(rel, "has no instructions")
-        return
-
-    # Case-sensitive: the launcher (profile.py check_user_containerfile) looks for the ARG named BASE and
-    # a FROM of exactly ${BASE}; `ARG base` declares a different, unused argument and FROM gets nothing.
-    first_line, first = instructions[0]
-    if not re.fullmatch(r"ARG\s+BASE", first):
-        rep.error(rel, f"line {first_line}: first instruction must be 'ARG BASE' (ab passes the current agentbox-omp tag)")
-    if len(instructions) < 2:
-        rep.error(rel, "second instruction must be 'FROM ${BASE}'")
-    else:
-        second_line, second = instructions[1]
-        if not re.fullmatch(r"FROM\s+\$\{BASE\}(\s+(?:AS|as)\s+\S+)?", second):
-            rep.error(rel, f"line {second_line}: second instruction must be 'FROM ${{BASE}}'")
-
-    for number, instruction in instructions:
-        verb = instruction.split(None, 1)[0].upper() if instruction.split() else ""
-        if verb in ("USER", "ENTRYPOINT", "CMD"):
-            rep.error(rel, f"line {number}: must not set {verb} (the agentbox base image owns it)")
-
-        # Only an instruction that fetches is held to the checksum rule: a URL in ENV, LABEL or a comment
-        # inside an ARG default downloads nothing (the Claude checker applies the same RUN/ADD rule).
-        if verb not in FETCHING_VERBS:
-            continue
-        urls = re.findall(r"https?://[^\s'\"`;)]+", instruction)
-        if not urls:
-            continue
-        has_digest = re.search(r"\b[0-9a-f]{64}\b", instruction)
-        has_verify = re.search(r"sha256sum|shasum\s+-a\s*256|sha256\s+-c", instruction)
-        if not (has_digest and has_verify):
-            rep.error(rel, f"line {number}: download is not checksum-verified ({urls[0]})")
+    check_containerfile_rules(text, rel, rep, "agentbox-omp")
 
 
 def check_hygiene(root: Path, rep: Report) -> None:
@@ -808,8 +1009,6 @@ def check_hygiene(root: Path, rep: Report) -> None:
     matching .env*, *.pem, *.key or id_*, or a secrets/ directory, is an error
     anywhere, .dev/ included; .dev/ is otherwise skipped, because it is
     gitignored and never deployed."""
-    import fnmatch
-
     dev_dir = root / ".dev"
 
     for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
@@ -835,7 +1034,7 @@ def check_hygiene(root: Path, rep: Report) -> None:
             rel = rel_of(root, entry)
 
             # Secret-looking names are an error anywhere, .dev/ included.
-            secret = next((p for p in SECRET_PATTERNS if fnmatch.fnmatch(name, p)), None)
+            secret = secret_pattern(name)
             if name == SECRETS_NAME:
                 secret = SECRETS_NAME
             if secret is not None:
@@ -858,10 +1057,6 @@ def check_hygiene(root: Path, rep: Report) -> None:
 
 # --- seed/ -----------------------------------------------------------------
 
-# A credential-shaped line: `apiKey: sk-...`, `"token": "..."`, `password = ...`.
-CREDENTIAL_LINE = re.compile(
-    r"""^\s*["']?(?P<key>apiKey|api_key|apikey|token|secret|password|authorization)["']?\s*[:=]\s*["']?(?P<value>[^\s"',]*)""",
-    re.IGNORECASE)
 SEED_DIR = "seed"
 
 
@@ -879,6 +1074,9 @@ def check_seed(root: Path, rep) -> None:
         return
     for entry in sorted(seed.iterdir(), key=lambda p: p.name):
         rel = f"{SEED_DIR}/{entry.name}"
+        if entry.is_symlink():
+            rep.error(rel, "is a symlink; deploy refuses it (keep a real file in seed/)")
+            continue
         if entry.is_dir():
             rep.error(rel, "seed/ holds files only: agentbox reads flat files from ~/.config/agentbox/<agent>/")
             continue
@@ -887,19 +1085,7 @@ def check_seed(root: Path, rep) -> None:
         except OSError as exc:
             rep.error(rel, f"cannot read: {exc}")
             continue
-        for n, line in enumerate(text.splitlines(), 1):
-            m = CREDENTIAL_LINE.match(line)
-            if not m:
-                continue
-            key, value = m.group("key"), m.group("value")
-            if entry.name == "models.yml" and key.lower() == "apikey":
-                rep.error(rel, f"line {n}: `apiKey` is refused in the model seed by agentbox itself; remove "
-                               "it, keys live in ~/.config/agentbox/keys/ (`ab keys set <provider>`)")
-                continue
-            if value.lower() in ("", "none", "null", "~") or value.startswith("$"):
-                continue
-            rep.error(rel, f"line {n} looks like a credential ({key}: ...); seeds are keyless, keys go "
-                           "through `ab keys set <provider>`")
+        check_seed_text(entry.name, text, rel, rep)
 
 
 # --- entry point ------------------------------------------------------------
