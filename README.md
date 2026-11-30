@@ -83,8 +83,9 @@ changed behaviour.
 
 ### 3. Commit
 
-One commit per green step, with a message that says what now works. Don't push
-unless asked.
+One commit per green step, with a message that says what now works. An agent
+does not push unless asked; you push before deploying, because `deploy` installs
+only a commit that origin has and this repo is at.
 
 ### 4. Deploy
 
@@ -92,29 +93,34 @@ On the host, not in a sandbox:
 
 ```sh
 ./build.sh status    # live profile commit vs this repo's HEAD, plugin pins, ab
-./build.sh deploy    # clone ~/.config/agentbox/omp/profile, or git pull --ff-only it
-./build.sh install   # ab profile install omp, + ab image build omp
-./build.sh all       # check, deploy, install; stops at the first failure
+./build.sh deploy    # check, then clone or fast-forward ~/.config/agentbox/omp/profile to HEAD
+./build.sh install   # agentbox profile install omp, + agentbox image build omp
+./build.sh all       # deploy (with its check), install; stops at the first failure
 ```
 
 `deploy` and `install` are **host only**. They refuse with exit 2 when
 `AGENTBOX_SESSION` is set or `/run/agentbox` exists, so an agent inside a
 sandbox cannot reach the live profile.
 
-On a new host, `deploy` sees that the live directory does not exist (or is
-empty), creates `~/.config/agentbox/omp/` and clones this repo (its `origin`
-URL, or this checkout if it has no origin) to `profile/`. After that it only
-fast-forwards: if the directory exists but is not a clean clone of this repo
-with the same `origin`, it refuses with exit 2 and prints the one-time
-migration: move it aside to `profile.pre-repo`, then `git clone` this repo in
-its place. A live clone with commits this repo lacks counts as diverged, not
-clean. The pull comes from the live clone's `origin`, not from this checkout,
-so after it `deploy` compares the two HEADs and fails with "push this repo
-first" when they differ.
+`deploy` runs `check` first, and refuses with exit 2 when this repo has uncommitted changes:
+`check` reads the working tree but `deploy` ships HEAD. The live profile is
+`${AB_CONFIG_DIR:-~/.config/agentbox}/omp/profile` (`AGENTBOX_OMP_PROFILE` overrides it).
+If it does not exist (or is empty), it is a first-time setup: `deploy` clones this repo's `origin`
+(or this checkout, if it has no origin) beside it, checks that the clone is at this repo's HEAD,
+and only then moves it into place, so an unpushed commit or an empty origin leaves no live profile.
+After that it only fast-forwards: it fetches the live clone's `origin`, compares the fetched commit
+with this repo's HEAD, and moves the live clone (`merge --ff-only`) to exactly that commit. When
+origin is behind it says "push this repo first"; when origin is ahead, "pull into this repo"; the
+live profile is left untouched in both cases. If the live directory exists but is not a clean clone
+of this repo with the same `origin`, or has commits this repo lacks (diverged), it refuses with
+exit 2 and prints the one-time migration: move it aside to `profile.pre-repo`, then `git clone`
+this repo in its place. A missing seed is installed from `seed/` (never over an existing one, never
+through a symlink) and each one installed is named.
 
-`install` runs `ab profile install omp`, then `ab image build omp` if a
-`Containerfile` exists. It exits 3 if `ab` is not on PATH or lacks one of those
-commands, which it decides by running the subcommand with `--help`.
+`install` runs `agentbox profile install omp`, then `agentbox image build omp` if the
+*live* profile has a `Containerfile` (that is the file agentbox builds). It looks for `agentbox`
+first and falls back to `ab` (ApacheBench also installs an `ab`), and exits 3 if neither is on
+PATH or the one found lacks those commands, which it decides by running each with `--help`.
 
 ### 5. Run clean
 
@@ -129,11 +135,12 @@ Use it to tell "the profile broke it" apart from "the project broke it".
 ```sh
 git revert <bad commit>     # or: git revert --no-commit <range> && git commit
 ./build.sh check
+git push
 ./build.sh all              # on the host
 ```
 
-Roll *forward* with a revert commit rather than resetting history: `deploy` is
-`pull --ff-only` and refuses a rewritten branch. If you do need to rewind, do it
+Roll *forward* with a revert commit rather than resetting history: `deploy`
+fast-forwards only and refuses a rewritten branch. If you do need to rewind, do it
 in this repo, then move the live clone aside and re-clone using the migration
 `deploy` prints.
 
@@ -146,6 +153,5 @@ agentbox. `deploy` and `install` do not and will refuse.
 which is gitignored and holds EGM's artifacts (`.dev/docs`, see `AGENTS.md`)
 and show-me's HTML files (`.dev/show-me`). A run that produced artifacts still
 passes, and `.dev/` is skipped by the symlink and size rules because it is
-never deployed. The secret-name rules (`.env*`, `*.pem`, `*.key`, `id_*`, a
-`secrets/` directory) still apply inside it, so don't park anything sensitive
+never deployed. The secret-name rules (the names agentbox masks: `.env`, `.env.*`, `*.env`, `.netrc`, `.pgpass`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`; and `id_*`, a `secrets/` directory) still apply inside it, so don't park anything sensitive
 there.

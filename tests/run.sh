@@ -758,7 +758,7 @@ exit_code_case "shared: build.sh check exits 0 on this repository — pass" 0 \
 # build.sh check returns the checker's exit status, so the checker's 1 is build.sh's.
 exit_code_case "shared: build.sh check exits 1 when check fails — fail" 1 \
 	"unexpected top-level entry" \
-	env "BROKEN=1" bash -c 'fx="$1"; mkdir -p "$fx" && cp -a "$2"/. "$fx"/ && printf "x\n" > "$fx/notes.md" && python3 "$fx/tools/check.py" --root "$fx"' _ "$WORK/repo-copy" "$REPO_DIR"
+	bash -c 'fx="$1"; mkdir -p "$fx" && cp -a "$2"/. "$fx"/ && printf "x\n" > "$fx/notes.md" && "$fx/build.sh" check' _ "$WORK/repo-copy" "$REPO_DIR"
 
 exit_code_case "shared: build.sh status exits 0 — pass" 0 \
 	"plugins:" \
@@ -796,32 +796,115 @@ exit_code_case "shared: build.sh status fails when plugins.toml does not parse �
 	"(plugins.toml does not parse)" \
 	bash -c 'mkdir -p "$2" && cp -a "$1"/. "$2"/ && rm -rf "$2/.git" && printf "name = [[\n" > "$2/plugins.toml" && AGENTBOX_OMP_PROFILE="$2/no-such/profile" "$2/build.sh" status' _ "$REPO_DIR" "$WORK/broken-plugins-repo"
 
-# deploy itself is host only, so scratch repositories stand in for origin, the live clone and this checkout
-# and the functions are called directly from a sourced build.sh.
-git_q() { git -c user.name=t -c user.email=t@t.invalid -c init.defaultBranch=main "$@" >/dev/null 2>&1; }
-deploy_scratch() {  # deploy_scratch DIR -> DIR/origin.git, DIR/repo and DIR/live, all at the same commit
-	local d="$1"
-	mkdir -p "$d" && git_q init --bare "$d/origin.git" && git_q clone "$d/origin.git" "$d/repo" \
-		&& printf 'one\n' > "$d/repo/f" && git_q -C "$d/repo" add f && git_q -C "$d/repo" commit -m one \
-		&& git_q -C "$d/repo" push origin HEAD && git_q clone "$d/origin.git" "$d/live"
+REPO_ROOT="$REPO_DIR"; PROFILE_NAME=omp; PROFILE_VAR=AGENTBOX_OMP_PROFILE
+deploy_case() { exit_code_case "$@"; }
+# BEGIN shared deploy cases: identical in the three profile repos' tests/run.sh (a case below compares them).
+# deploy and install are host only, so each case runs this repo's build.sh in a scratch copy that is its own
+# git repository with a bare origin, a live profile under a scratch config dir, the host guards pointed
+# away from this sandbox, and (for install) a stand-in agentbox that logs its arguments.
+SCRATCH_ROOT="$(mktemp -d)"
+trap 'rm -rf "$SCRATCH_ROOT" "${WORK:-}" "${TMP:-}"' EXIT
+sgit() { git -c user.name=t -c user.email=t@t.invalid -c init.defaultBranch=main -c advice.detachedHead=false "$@" >/dev/null 2>&1; }
+# scratch NAME -> DIR with DIR/repo (a committed copy of this repo, pushed to DIR/origin.git) and DIR/cfg
+scratch() {
+  local d="$SCRATCH_ROOT/$1"
+  mkdir -p "$d/repo" "$d/cfg" || return 1
+  tar -C "$REPO_ROOT" --exclude=./.git --exclude=./.dev --exclude=./seed --exclude=__pycache__ -cf - . \
+    | tar -C "$d/repo" -xf - || return 1
+  sgit init --bare "$d/origin.git" && sgit -C "$d/repo" init && sgit -C "$d/repo" add -A \
+    && sgit -C "$d/repo" commit -m one && sgit -C "$d/repo" remote add origin "$d/origin.git" \
+    && sgit -C "$d/repo" push -u origin HEAD:main || return 1
+  printf '%s\n' "$d"
 }
-d="$WORK/deploy-ok"; deploy_scratch "$d"
-exit_code_case "shared: build.sh deploy accepts a live clone at this repo's HEAD — pass" 0 "" \
-	bash -c 'source "$1"; live_matches_repo "$2" "$3"' _ "$BUILD" "$d/live" "$d/repo"
-d="$WORK/deploy-unpushed"; deploy_scratch "$d"
-printf 'two\n' > "$d/repo/f"; git_q -C "$d/repo" commit -am two
-exit_code_case "shared: build.sh deploy refuses when this repo is unpushed — fail" 1 "push this repo first" \
-	bash -c 'source "$1"; git -C "$2" pull --ff-only -q && live_matches_repo "$2" "$3"' _ \
-	"$BUILD" "$d/live" "$d/repo"
-d="$WORK/deploy-diverged"; deploy_scratch "$d"
-printf 'live\n' > "$d/live/f"; git_q -C "$d/live" commit -am live-edit
-exit_code_case "shared: build.sh deploy treats a live clone with its own commits as diverged — fail" 1 "diverged" \
-	bash -c 'source "$1"; LIVE="$2"; REPO="$3"; live_is_clean_clone || { printf "%s\n" "$REASON"; exit 1; }' _ \
-	"$BUILD" "$d/live" "$d/repo"
+# on_host DIR CMD... -> run CMD with the host guards off and the live profile at DIR/cfg/<profile>/profile
+on_host() {
+  local d="$1"; shift
+  env -u AGENTBOX_SESSION -u "$PROFILE_VAR" BUILD_SH_SANDBOX_MARKER="$d/no-sandbox-here" AB_CONFIG_DIR="$d/cfg" \
+    PATH="$d/bin:$PATH" "$@"
+}
+live_of() { printf '%s/cfg/%s/profile\n' "$1" "$PROFILE_NAME"; }
+commit_in() { printf '%s\n' "$3" >"$1/repo/$2" && sgit -C "$1/repo" add "$2" && sgit -C "$1/repo" commit -m "$2"; }
+head_of() { git -C "$1" rev-parse HEAD 2>/dev/null; }
+# deploy_to_head DIR -> deploy, then the live clone must be at the scratch repo's HEAD
+deploy_to_head() { on_host "$1" "$1/repo/build.sh" deploy && [[ "$(head_of "$(live_of "$1")")" == "$(head_of "$1/repo")" ]]; }
+deploy_with_seed() { on_host "$1" "$1/repo/build.sh" deploy && test -f "$1/cfg/$PROFILE_NAME/extra.yml"; }
 
-# NOT COVERED: exit 3 (ab lacks the command). install refuses with exit 2
-# before it looks for ab whenever /run/agentbox exists, so this path is only
-# reachable from a host shell. Reported, not excused.
+d="$(scratch first)"
+deploy_case "shared: build.sh deploy clones a missing live profile at this repo's HEAD — pass" 0 "live profile created" \
+  deploy_to_head "$d"
+d="$(scratch first-unpushed)"; commit_in "$d" docs/unpushed.md x
+deploy_case "shared: build.sh deploy first-time clone refuses when this repo is unpushed — fail" 1 "push this repo first" \
+  on_host "$d" "$d/repo/build.sh" deploy
+deploy_case "shared: build.sh deploy first-time clone leaves no live profile when refused — pass" 0 "" \
+  test ! -e "$(live_of "$d")"
+d="$(scratch first-empty-origin)"; rm -rf "$d/origin.git" && sgit init --bare "$d/origin.git"
+deploy_case "shared: build.sh deploy first-time clone refuses an empty origin — fail" 1 "has no commit to deploy" \
+  on_host "$d" "$d/repo/build.sh" deploy
+
+d="$(scratch ff)"; sgit clone "$d/origin.git" "$(live_of "$d")"; commit_in "$d" docs/new.md x
+sgit -C "$d/repo" push origin HEAD:main
+deploy_case "shared: build.sh deploy fast-forwards the live clone to this repo's HEAD — pass" 0 "live profile is now at" \
+  deploy_to_head "$d"
+d="$(scratch unpushed)"; sgit clone "$d/origin.git" "$(live_of "$d")"; commit_in "$d" docs/new.md x
+deploy_case "shared: build.sh deploy refuses when this repo is unpushed — fail" 1 "push this repo first" \
+  on_host "$d" "$d/repo/build.sh" deploy
+d="$(scratch ahead)"; sgit clone "$d/origin.git" "$(live_of "$d")"; before="$(head_of "$(live_of "$d")")"
+sgit clone "$d/origin.git" "$d/other" && printf 'x\n' >"$d/other/docs/elsewhere.md" && sgit -C "$d/other" add -A \
+  && sgit -C "$d/other" commit -m other && sgit -C "$d/other" push origin HEAD:main
+deploy_case "shared: build.sh deploy refuses when origin is ahead of this repo — fail" 1 "pull into this repo" \
+  on_host "$d" "$d/repo/build.sh" deploy
+deploy_case "shared: build.sh deploy leaves the live clone alone when origin is ahead — pass" 0 "" \
+  test "$(head_of "$(live_of "$d")")" == "$before"
+d="$(scratch diverged)"; sgit clone "$d/origin.git" "$(live_of "$d")"
+printf 'live\n' >"$(live_of "$d")/docs/live.md"; sgit -C "$(live_of "$d")" add -A; sgit -C "$(live_of "$d")" commit -m live-edit
+deploy_case "shared: build.sh deploy treats a live clone with its own commits as diverged — fail" 2 "diverged" \
+  on_host "$d" "$d/repo/build.sh" deploy
+d="$(scratch dirty)"; printf 'x\n' >>"$d/repo/README.md"
+deploy_case "shared: build.sh deploy refuses uncommitted changes — fail" 2 "uncommitted changes" \
+  on_host "$d" "$d/repo/build.sh" deploy
+d="$(scratch failing-check)"; commit_in "$d" notes.txt x; sgit -C "$d/repo" push origin HEAD:main
+deploy_case "shared: build.sh deploy runs check first — fail" 1 "check: failed" \
+  on_host "$d" "$d/repo/build.sh" deploy
+d="$(scratch seed)"; mkdir -p "$d/repo/seed" && printf 'theme: dark\n' >"$d/repo/seed/extra.yml"
+deploy_case "shared: build.sh deploy installs a missing seed and names it — pass" 0 "installed seed/extra.yml" \
+  deploy_with_seed "$d"
+d="$(scratch seed-link)"; mkdir -p "$d/repo/seed" && printf 'host file\n' >"$d/hostfile" && ln -s "$d/hostfile" "$d/repo/seed/extra.yml"
+deploy_case "shared: build.sh deploy refuses a symlinked seed — fail" 1 "symlink" \
+  on_host "$d" "$d/repo/build.sh" deploy
+deploy_case "shared: build.sh deploy refuses a symlinked seed — pass (nothing copied)" 0 "" \
+  test ! -e "$d/cfg/$PROFILE_NAME/extra.yml"
+# seed_install on its own, without the check in front of it: the symlink is still refused.
+deploy_case "shared: build.sh deploy refuses a symlinked seed — fail (seed_install alone)" 1 "is a symlink" \
+  bash -c 'source "$1"; seed_install' _ "$d/repo/build.sh"
+
+# Each host guard on its own.
+deploy_case "shared: build.sh deploy exits 2 with AGENTBOX_SESSION set — fail" 2 "host only" \
+  env AGENTBOX_SESSION=1 BUILD_SH_SANDBOX_MARKER="$SCRATCH_ROOT/none" "$REPO_ROOT/build.sh" deploy
+mkdir -p "$SCRATCH_ROOT/marker"
+deploy_case "shared: build.sh deploy exits 2 where the sandbox directory exists — fail" 2 "host only" \
+  env -u AGENTBOX_SESSION BUILD_SH_SANDBOX_MARKER="$SCRATCH_ROOT/marker" "$REPO_ROOT/build.sh" deploy
+
+# install: agentbox before ab, and the live profile's Containerfile decides the image build.
+d="$(scratch install)"; sgit clone "$d/origin.git" "$(live_of "$d")"; rm -f "$(live_of "$d")/Containerfile"
+mkdir -p "$d/bin"
+printf '#!/bin/sh\necho "agentbox $*" >>"%s/log"\n' "$d" >"$d/bin/agentbox"
+printf '#!/bin/sh\necho "ab $*" >>"%s/log"\nexit 1\n' "$d" >"$d/bin/ab"
+chmod +x "$d/bin/agentbox" "$d/bin/ab"
+deploy_case "shared: build.sh install builds only what the live profile has — pass" 0 "no Containerfile in" \
+  on_host "$d" "$d/repo/build.sh" install
+deploy_case "shared: build.sh install runs agentbox, not another ab — pass" 0 "agentbox profile install $PROFILE_NAME" \
+  bash -c 'cat "$1"; ! grep -q "^ab \|image build" "$1"' _ "$d/log"
+
+deploy_case "shared: build.sh reads the live profile from AB_CONFIG_DIR — pass" 0 "live:  $SCRATCH_ROOT/cfgdir/$PROFILE_NAME/profile" \
+  env -u "$PROFILE_VAR" AB_CONFIG_DIR="$SCRATCH_ROOT/cfgdir" "$REPO_ROOT/build.sh" status
+mkdir -p "$SCRATCH_ROOT/notgit/$PROFILE_NAME/profile" && : >"$SCRATCH_ROOT/notgit/$PROFILE_NAME/profile/x"
+deploy_case "shared: build.sh status exits 1 when the live profile is not deployable — fail" 1 "not deployable" \
+  env -u "$PROFILE_VAR" AB_CONFIG_DIR="$SCRATCH_ROOT/notgit" "$REPO_ROOT/build.sh" status
+d="$SCRATCH_ROOT/ab-only"; mkdir -p "$d/bin" && printf '#!/bin/sh\nexit 1\n' >"$d/bin/ab" && chmod +x "$d/bin/ab"
+deploy_case "shared: build.sh install exits 3 when the ab on PATH is not agentbox's — fail" 3 "is this ab agentbox's?" \
+  env -u AGENTBOX_SESSION BUILD_SH_SANDBOX_MARKER="$d/none" PATH="$d/bin:/usr/bin:/bin" "$REPO_ROOT/build.sh" install
+# END shared deploy cases
+
 
 # --- the parity promise ------------------------------------------------------
 # Every "shared:" label in this file exists in the sibling repo's run.sh, compared without a trailing

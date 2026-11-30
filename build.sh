@@ -3,33 +3,54 @@
 #
 #   ./build.sh check     offline validation of this repo          (anywhere)
 #   ./build.sh status    live profile vs this repo, plugin pins   (anywhere)
-#   ./build.sh deploy    clone or fast-forward the live profile; install missing seeds (host only)
-#   ./build.sh install   ab profile install + ab image build      (host only)
-#   ./build.sh all       check, deploy, install; stop on failure  (host only)
+#   ./build.sh deploy    check, then clone or fast-forward the live profile to this repo's HEAD; install missing seeds (host only)
+#   ./build.sh install   agentbox profile install + agentbox image build (host only)
+#   ./build.sh all       deploy, then install; stop on failure    (host only)
 #
-# Exit status: 0 ok, 1 check failed, 2 refused (wrong place / usage), 3 ab cannot do it.
+# Exit status: 0 ok, 1 check failed, 2 refused (wrong place / usage), 3 agentbox cannot do it.
 
 set -uo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROFILE="omp"
-LIVE="${AGENTBOX_OMP_PROFILE:-$HOME/.config/agentbox/omp/profile}"
-# agentbox also reads a few files from the directory ABOVE the live profile (~/.config/agentbox/<agent>/),
+# The live profile: where agentbox reads it (its config dir, AB_CONFIG_DIR, default ~/.config/agentbox), or
+# the per-profile override.
+LIVE="${AGENTBOX_OMP_PROFILE:-${AB_CONFIG_DIR:-$HOME/.config/agentbox}/omp/profile}"
+# agentbox also reads a few files from the directory ABOVE the live profile (<config dir>/<agent>/),
 # never from the profile itself: keyless seeds and personal config a session mounts read-only. SEEDS names
 # the ones agentbox looks for; seed/<name> in this repo is a copy that `deploy` installs when the live one
-# is missing (never over it), and `status` reports each. Keys never go in them: `ab keys set <provider>`.
+# is missing (never over it), and `status` reports each. Keys never go in them: `agentbox keys set <provider>`.
 SEEDS="models.yml config.yml mcp.json"
 SEED_DIR="$REPO/seed"
+# A session sandbox has this directory; the host does not. Overridable only so tests/run.sh can exercise each
+# of the two host guards on its own.
+SANDBOX_MARKER="${BUILD_SH_SANDBOX_MARKER:-/run/agentbox}"
 
 say()  { printf '%s\n' "$*"; }
 warn() { printf '%s\n' "$*" >&2; }
 
-# HOST ONLY: the live profile and `ab` live on the host, not in a session sandbox.
+# HOST ONLY: the live profile and agentbox live on the host, not in a session sandbox.
 require_host() {
   local what="$1"
-  if [[ -n "${AGENTBOX_SESSION:-}" || -e /run/agentbox ]]; then
+  if [[ -n "${AGENTBOX_SESSION:-}" || -e "$SANDBOX_MARKER" ]]; then
     warn "build.sh $what: refusing to run inside an agentbox sandbox; this is host only."
     warn "  Run it from a terminal on the host, in a checkout of this repo."
+    exit 2
+  fi
+}
+
+# check reads the working tree but deploy ships HEAD: an uncommitted change would pass check and never deploy.
+require_committed() {
+  local what="$1" dirty
+  if ! git -C "$REPO" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    warn "build.sh $what: $REPO has no commit to deploy."
+    exit 2
+  fi
+  dirty="$(git -C "$REPO" status --porcelain 2>/dev/null)"
+  if [[ -n "$dirty" ]]; then
+    warn "build.sh $what: refusing: this repo has uncommitted changes, and deploy ships HEAD, not the working tree."
+    warn "  Commit (and push) them first, or stash them:"
+    warn "$(printf '%s\n' "$dirty" | sed 's/^/    /')"
     exit 2
   fi
 }
@@ -41,17 +62,26 @@ clone_source() {
   if [[ -n "$origin" ]]; then printf '%s\n' "$origin"; else printf '%s\n' "$REPO"; fi
 }
 
+# The launcher is installed as `agentbox`, with `ab` as an alias; another `ab` (ApacheBench) may come first on
+# PATH, so `agentbox` is tried first. AB is the path found, AB_NAME what messages call it.
+AB="$(command -v agentbox 2>/dev/null || command -v ab 2>/dev/null || true)"
+AB_NAME="$(basename -- "${AB:-agentbox}")"
+
 ab_has() {  # ab_has "profile install" -> 0 if that subcommand exists
-  command -v ab >/dev/null 2>&1 || return 1
+  [[ -n "$AB" ]] || return 1
   # shellcheck disable=SC2086
-  ab $1 --help >/dev/null 2>&1
+  "$AB" $1 --help >/dev/null 2>&1
+}
+
+run_check() {
+  python3 -I -B "$REPO/tools/check.py" "$@" --root "$REPO"
 }
 
 # --- check -----------------------------------------------------------------
 
 cmd_check() {
   say "== check: $REPO"
-  python3 "$REPO/tools/check.py" --root "$REPO"
+  run_check
   local rc=$?
   if (( rc == 0 )); then say "check: ok"; else say "check: failed"; fi
   return $rc
@@ -61,8 +91,8 @@ cmd_check() {
 
 # True if $LIVE is missing or an empty directory: deploy may clone into it.
 live_is_absent() {
-  [[ ! -e "$LIVE" ]] && return 0
-  [[ -d "$LIVE" && -z "$(ls -A -- "$LIVE" 2>/dev/null)" ]]
+  [[ ! -e "$LIVE" && ! -L "$LIVE" ]] && return 0
+  [[ -d "$LIVE" && ! -L "$LIVE" && -z "$(ls -A -- "$LIVE" 2>/dev/null)" ]]
 }
 
 # Is $LIVE a clean clone of this repo? Sets REASON on failure.
@@ -92,34 +122,44 @@ live_is_clean_clone() {
     REASON="has uncommitted local changes"
     return 1
   fi
-  # A live clone with commits this repo lacks is diverged, for deploy as for status: a fast-forward from
-  # origin would not reconcile it, and an edit made live instead of here must not be papered over.
+  # A live clone with commits this repo lacks is diverged, for deploy as for status: a fast-forward
+  # would not reconcile it, and an edit made live instead of here must not be papered over.
   local live_head
   live_head="$(git -C "$LIVE" rev-parse HEAD 2>/dev/null)"
-  if ! git -C "$REPO" merge-base --is-ancestor "$live_head" HEAD 2>/dev/null; then
+  if [[ -z "$live_head" ]] || ! git -C "$REPO" merge-base --is-ancestor "$live_head" HEAD 2>/dev/null; then
     REASON="has commits this repo does not (diverged: ${live_head:0:12} is not an ancestor of this repo's HEAD)"
     return 1
   fi
   return 0
 }
 
-# After a pull, the live clone must be at this repo's HEAD. deploy fast-forwards the live clone from ITS
-# origin, so an unpushed commit here leaves it behind while the pull reports success; that is the case
-# this catches. Takes the two paths as arguments so tests can run it against scratch repositories.
-live_matches_repo() {
-  local live="$1" repo="$2" live_head repo_head
-  live_head="$(git -C "$live" rev-parse HEAD 2>/dev/null)"
-  repo_head="$(git -C "$repo" rev-parse HEAD 2>/dev/null)"
-  if [[ -z "$live_head" || -z "$repo_head" ]]; then
-    warn "build.sh deploy: cannot read HEAD of $live or $repo"
+# The live clone, after a clone or a fetch from its origin, must be able to reach exactly this repo's HEAD,
+# and that HEAD must be what origin has: deploy installs what was checked here and nothing else. $3 is the
+# commit origin has (the live clone's HEAD right after a clone, its upstream after a fetch). Prints why not.
+# Takes paths as arguments so tests can run it against scratch repositories.
+origin_matches_repo() {
+  local live="$1" repo="$2" theirs="$3" ours
+  ours="$(git -C "$repo" rev-parse --verify -q HEAD 2>/dev/null)"
+  if [[ -z "$ours" ]]; then
+    warn "build.sh deploy: cannot read HEAD of $repo"
     return 1
   fi
-  if [[ "$live_head" != "$repo_head" ]]; then
-    warn "build.sh deploy: live profile is at ${live_head:0:12} but this repo is at ${repo_head:0:12};"
-    warn "  push this repo first (deploy fast-forwards the live clone from its origin)."
+  if [[ -z "$theirs" ]]; then
+    warn "build.sh deploy: origin ($(clone_source)) has no commit to deploy; push this repo first."
     return 1
   fi
-  return 0
+  [[ "$theirs" == "$ours" ]] && return 0
+  if git -C "$live" merge-base --is-ancestor "$ours" "$theirs" 2>/dev/null; then
+    warn "build.sh deploy: origin is at ${theirs:0:12}, ahead of this repo (${ours:0:12});"
+    warn "  pull into this repo, run ./build.sh check, then deploy (the live profile was not changed)."
+  elif git -C "$repo" merge-base --is-ancestor "$theirs" "$ours" 2>/dev/null; then
+    warn "build.sh deploy: origin is at ${theirs:0:12} but this repo is at ${ours:0:12};"
+    warn "  push this repo first (the live profile was not changed)."
+  else
+    warn "build.sh deploy: origin (${theirs:0:12}) and this repo (${ours:0:12}) have diverged;"
+    warn "  reconcile them here, push, then deploy (the live profile was not changed)."
+  fi
+  return 1
 }
 
 print_migration() {
@@ -136,6 +176,9 @@ cmd_status() {
   head="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo '(no commits)')"
   say "repo:  $REPO"
   say "  HEAD $head"
+  if [[ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]]; then
+    say "  has uncommitted changes; deploy refuses until they are committed"
+  fi
 
   say "live:  $LIVE"
   if live_is_clean_clone; then
@@ -143,23 +186,22 @@ cmd_status() {
     say "  HEAD $live_head"
     if [[ "$live_head" == "$head" ]]; then
       say "  up to date with this repo"
-    elif git -C "$REPO" merge-base --is-ancestor "$live_head" "$head" 2>/dev/null; then
+    else
       local behind
       behind="$(git -C "$REPO" rev-list --count "$live_head..$head" 2>/dev/null)"
-      say "  $behind commit(s) behind this repo; ./build.sh deploy will fast-forward it"
-    else
-      say "  diverged from this repo (not an ancestor of HEAD)"
+      say "  $behind commit(s) behind this repo; push, then ./build.sh deploy will fast-forward it"
     fi
   elif live_is_absent; then
     say "  does not exist yet; ./build.sh deploy will clone this repo there"
   else
     say "  not deployable: $REASON"
+    rc=1
   fi
 
   say "plugins:"
   if [[ ! -f "$REPO/plugins.toml" ]]; then
     say "  (no plugins.toml)"
-  elif list="$(python3 "$REPO/tools/check.py" --list-plugins --root "$REPO")"; then
+  elif list="$(run_check --list-plugins)"; then
     [[ -z "$list" ]] || while read -r id source ref; do
       say "  $id  $source  ${ref:0:12}"
     done <<<"$list"
@@ -172,13 +214,13 @@ cmd_status() {
   say "seeds: $(seed_dst)"
   seed_report
 
-  say "ab:"
-  if ! command -v ab >/dev/null 2>&1; then
-    say "  not on PATH (expected inside a session sandbox; needed on the host)"
+  say "agentbox:"
+  if [[ -z "$AB" ]]; then
+    say "  neither agentbox nor ab is on PATH (expected inside a session sandbox; needed on the host)"
   else
-    say "  $(command -v ab)"
+    say "  $AB"
     if ab_has "profile install"; then say "  profile install: available"
-    else say "  profile install: NOT available"; fi
+    else say "  profile install: NOT available (is this $AB_NAME agentbox's?)"; fi
     if ab_has "image build"; then say "  image build: available"
     else say "  image build: NOT available"; fi
   fi
@@ -198,7 +240,7 @@ seed_report() {
   for n in $SEEDS; do names+=("$n"); done
   if [[ -d "$SEED_DIR" ]]; then
     for f in "$SEED_DIR"/*; do
-      [[ -f "$f" ]] || continue
+      [[ -f "$f" || -L "$f" ]] || continue
       n="$(basename -- "$f")"
       case " ${names[*]-} " in *" $n "*) ;; *) names+=("$n") ;; esac
     done
@@ -209,7 +251,9 @@ seed_report() {
   fi
   for n in "${names[@]}"; do
     local repo="$SEED_DIR/$n" live="$dst/$n" state
-    if [[ -f "$repo" && -f "$live" ]]; then
+    if [[ -L "$repo" ]]; then
+      state="seed/$n is a SYMLINK; deploy refuses it (keep a real file there)"
+    elif [[ -f "$repo" && -f "$live" ]]; then
       if cmp -s -- "$repo" "$live"; then
         state="live = seed/$n"
       else
@@ -227,17 +271,23 @@ seed_report() {
 }
 
 # deploy: install each seed/<name> whose live copy is missing. Never over an existing one -- it may hold a
-# change made on the host -- and status says when the two differ.
+# change made on the host -- and status says when the two differ. seed/ is gitignored and writable from a
+# session, so it is checked with the rest before deploy gets here, and a symlink is refused rather than
+# followed (it would copy whatever host file it points at into a directory sessions read).
 seed_install() {
-  [[ -d "$SEED_DIR" ]] || return 0
+  [[ -d "$SEED_DIR" && ! -L "$SEED_DIR" ]] || { [[ ! -L "$SEED_DIR" ]] || { warn "build.sh deploy: seed/ is a symlink; refusing"; return 1; }; return 0; }
   local dst f n
   dst="$(seed_dst)"
   for f in "$SEED_DIR"/*; do
+    if [[ -L "$f" ]]; then
+      warn "build.sh deploy: seed/$(basename -- "$f") is a symlink; refusing to install it (keep a real file there)"
+      return 1
+    fi
     [[ -f "$f" ]] || continue
     n="$(basename -- "$f")"
-    [[ -e "$dst/$n" ]] && continue
+    [[ -e "$dst/$n" || -L "$dst/$n" ]] && continue
     mkdir -p -- "$dst" || return 1
-    cp -- "$f" "$dst/$n" && chmod 600 -- "$dst/$n" || return 1
+    cp -P -- "$f" "$dst/$n" && chmod 600 -- "$dst/$n" || return 1
     say "deploy: installed seed/$n -> $dst/$n"
   done
   return 0
@@ -251,14 +301,27 @@ deploy_seeds() {
 
 # --- deploy ----------------------------------------------------------------
 
-# First-time setup: clone this repo to $LIVE, creating its parent directories.
+# First-time setup: clone origin beside $LIVE, check that it is this repo's HEAD, then move it into place, so
+# a failed check leaves no live profile behind for sessions to load.
 bootstrap_live() {
-  local src
+  local src parent tmp theirs
   src="$(clone_source)"
+  parent="$(dirname -- "$LIVE")"
   say "== deploy: $LIVE does not exist; first-time setup"
-  mkdir -p -- "$(dirname -- "$LIVE")" || return 1
-  say "== deploy: git clone $src $LIVE"
-  git clone -- "$src" "$LIVE" || return 1
+  mkdir -p -- "$parent" || return 1
+  tmp="$(mktemp -d "$parent/.profile-clone.XXXXXX")" || return 1
+  say "== deploy: git clone $src"
+  if ! git clone -q -- "$src" "$tmp/profile"; then
+    rm -rf -- "$tmp"
+    return 1
+  fi
+  theirs="$(git -C "$tmp/profile" rev-parse --verify -q HEAD 2>/dev/null)"
+  if ! origin_matches_repo "$tmp/profile" "$REPO" "$theirs"; then
+    rm -rf -- "$tmp"
+    return 1
+  fi
+  if [[ -d "$LIVE" ]]; then rmdir -- "$LIVE" || { rm -rf -- "$tmp"; return 1; }; fi
+  mv -- "$tmp/profile" "$LIVE" && rmdir -- "$tmp" || return 1
   say "deploy: live profile created at $(git -C "$LIVE" rev-parse --short HEAD)"
   deploy_seeds || return 1
   say "deploy: next, ./build.sh install to install plugins and build the image"
@@ -267,6 +330,8 @@ bootstrap_live() {
 
 cmd_deploy() {
   require_host deploy
+  require_committed deploy
+  cmd_check || return $?
   if live_is_absent; then
     bootstrap_live
     return $?
@@ -277,9 +342,14 @@ cmd_deploy() {
     print_migration >&2
     exit 2
   fi
-  say "== deploy: git -C $LIVE pull --ff-only"
-  git -C "$LIVE" pull --ff-only || return 1
-  live_matches_repo "$LIVE" "$REPO" || return 1
+  # Fetch, compare, and only then move: a pull would land on whatever origin has, checked or not.
+  say "== deploy: git -C $LIVE fetch origin"
+  git -C "$LIVE" fetch -q origin || return 1
+  local theirs ours
+  theirs="$(git -C "$LIVE" rev-parse --verify -q '@{upstream}' 2>/dev/null)"
+  origin_matches_repo "$LIVE" "$REPO" "$theirs" || return 1
+  ours="$(git -C "$REPO" rev-parse HEAD)"
+  git -C "$LIVE" merge -q --ff-only "$ours" || return 1
   say "deploy: live profile is now at $(git -C "$LIVE" rev-parse --short HEAD)"
   deploy_seeds || return 1
   say "deploy: new sessions pick it up; existing sessions keep what they loaded"
@@ -290,26 +360,27 @@ cmd_deploy() {
 
 cmd_install() {
   require_host install
-  if ! command -v ab >/dev/null 2>&1; then
-    warn "build.sh install: ab is not on PATH; cannot install plugins or build the image."
+  if [[ -z "$AB" ]]; then
+    warn "build.sh install: neither agentbox nor ab is on PATH; cannot install plugins or build the image."
     exit 3
   fi
   if ! ab_has "profile install"; then
-    warn "build.sh install: this ab has no 'profile install' command yet."
+    warn "build.sh install: $AB has no 'profile install' command (is this $AB_NAME agentbox's?)."
     exit 3
   fi
-  say "== install: ab profile install $PROFILE"
-  ab profile install "$PROFILE" || return 1
+  say "== install: $AB_NAME profile install $PROFILE"
+  "$AB" profile install "$PROFILE" || return 1
 
-  if [[ -f "$REPO/Containerfile" ]]; then
+  # What agentbox builds is the live profile's Containerfile, not this checkout's.
+  if [[ -f "$LIVE/Containerfile" ]]; then
     if ! ab_has "image build"; then
-      warn "build.sh install: Containerfile present but this ab has no 'image build' command yet."
+      warn "build.sh install: Containerfile present but $AB has no 'image build' command."
       exit 3
     fi
-    say "== install: ab image build $PROFILE"
-    ab image build "$PROFILE" || return 1
+    say "== install: $AB_NAME image build $PROFILE"
+    "$AB" image build "$PROFILE" || return 1
   else
-    say "install: no Containerfile, skipping image build"
+    say "install: no Containerfile in $LIVE, skipping image build"
   fi
   say "install: ok"
   return 0
@@ -318,7 +389,6 @@ cmd_install() {
 # --- all -------------------------------------------------------------------
 
 cmd_all() {
-  cmd_check   || return $?
   cmd_deploy  || return $?
   cmd_install || return $?
   say "all: ok"
