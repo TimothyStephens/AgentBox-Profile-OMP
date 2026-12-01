@@ -1042,6 +1042,15 @@ else
 	fail "omp: rules/working-rules.md carries AGENTS.md's hard rules, always applied — pass" \
 		"rules/working-rules.md is missing, not alwaysApply: true, or its hard rules differ from AGENTS.md's"
 fi
+# Subagents write code too: they get the comment rules through the same always-applied file.
+comment_rules() { sed -n '/^## Comments and documentation/,/^## /p' "$1" | sed '/^## How to talk to me/d;/^$/d'; }
+if [[ -n "$(comment_rules "$REPO_DIR/AGENTS.md")" ]] \
+	&& [[ "$(comment_rules "$REPO_DIR/rules/working-rules.md")" == "$(comment_rules "$REPO_DIR/AGENTS.md")" ]]; then
+	pass "omp: rules/working-rules.md carries AGENTS.md's comment rules — pass"
+else
+	fail "omp: rules/working-rules.md carries AGENTS.md's comment rules — pass" \
+		"the '## Comments and documentation' section is missing from AGENTS.md or differs in rules/working-rules.md"
+fi
 
 # --- the parity promise ------------------------------------------------------
 # Every "shared:" label in this file exists in the sibling repo's run.sh, compared without a trailing
