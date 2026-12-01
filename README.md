@@ -21,7 +21,7 @@ that clone except `./build.sh deploy`, run on the host.
 | `Containerfile` | — | Optional user image layer (neovim 0.12.6) |
 | `build.sh`, `tools/`, `tests/` | — | Build machinery; never shipped into a session |
 | `THIRD_PARTY.md` | — | Provenance for everything vendored |
-| `docs/` | — | Format reference for each load directory, one file per directory, plus `decisions.md` |
+| `docs/` | — | Format reference for each load directory, one file per directory, plus `decisions.md` and `TODO.md` |
 | `reference/omp/` | — | OMP's own format docs, the spec this repo cites |
 | `seed/` | copied to `~/.config/agentbox/omp/` | Keyless copies of what agentbox reads from there: `models.yml`, `config.yml`, `mcp.json`. `deploy` installs a missing one and never overwrites; `status` reports each |
 
@@ -51,11 +51,12 @@ Auto-learn writes only to `~/.omp/agent/managed-skills`, which agentbox makes
 per-session and drains to a review inbox at teardown. Nothing here may depend
 on it.
 
-This repo has a sibling, `agentbox-profile-claude`, for Claude Code. `build.sh`,
-the `Containerfile`, the shared core block of `AGENTS.md` and the shared `check`
-rules are kept the same in both, and the test cases named `shared:` exist under
-the same name in both repos; `omp:` cases are this harness only. Change a shared
-part here and make the same change there.
+This repo has two siblings, `agentbox-profile-claude` (Claude Code) and
+`agentbox-profile-pi` (Pi). `build.sh`, the `Containerfile`, the shared core block
+of `AGENTS.md`, the shared `check` rules and the shared deploy cases of
+`tests/run.sh` are kept the same in all three; `tests/run.sh` compares them, and
+its `shared:` case labels, with the Claude checkout. `omp:` cases are this harness
+only. Change a shared part here and make the same change there.
 
 ## The loop
 

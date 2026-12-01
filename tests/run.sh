@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Tests for tools/check.py and build.sh.
+# Tests for tools/check.py, build.sh (check, status, deploy, install, seeds, host guards) and
+# rules/working-rules.md against AGENTS.md. Offline; writes only inside temporary directories.
 #
 #   ./tests/run.sh
 #
@@ -357,7 +358,7 @@ run_case "shared: no files over 1 MB in tracked paths — fail" fail \
 	"over the 1048576-byte limit" \
 	"dd if=/dev/zero of=tools/big.bin bs=1024 count=1100"
 
-# --- .env*, *.pem, id_* are errors anywhere, .dev/ included ----------------
+# --- secret-shaped names are errors anywhere, .dev/ included ---------------
 
 run_case "shared: .env* is an error anywhere — pass" ok "" \
 	"printf 'x\n' > tools/envrc && printf 'x\n' > tools/dotenv.md && printf 'x\n' > tools/.envrc"
@@ -755,7 +756,6 @@ exit_code_case "shared: build.sh check exits 0 on this repository — pass" 0 \
 	"check: ok" \
 	"$BUILD" check
 
-# build.sh check returns the checker's exit status, so the checker's 1 is build.sh's.
 exit_code_case "shared: build.sh check exits 1 when check fails — fail" 1 \
 	"unexpected top-level entry" \
 	bash -c 'fx="$1"; mkdir -p "$fx" && cp -a "$2"/. "$fx"/ && printf "x\n" > "$fx/notes.md" && "$fx/build.sh" check' _ "$WORK/repo-copy" "$REPO_DIR"
@@ -906,7 +906,7 @@ deploy_case "shared: build.sh install exits 3 when the ab on PATH is not agentbo
 # END shared deploy cases
 
 
-# --- shared: findings of 30 Nov (Containerfile, masked names, catalogs, seeds) ---
+# --- shared: Containerfile, masked names, catalogs, seeds ---------------------
 
 run_case "shared: Containerfile FROM may name its stage — pass" ok '' \
 	'sed -i '"'"'2s/.*/FROM ${BASE} AS tools/'"'"' Containerfile'
@@ -994,7 +994,7 @@ run_case "shared: seed/ models.yml follows the launcher's rules — fail (baseUr
 	'mkdir seed && printf '"'"'%s\n'"'"' providers: '"'"'  openai:'"'"' '"'"'    baseUrl: https://api.example.invalid/v1?org=x'"'"' > seed/models.yml'
 
 
-# --- findings of 30 Nov: cases that did not bite before ----------------------
+# --- omp: skill names, frontmatter parse errors, enabled: false, [[repo]] names ---
 
 run_case "omp: skill name required — fail" fail \
 	"skills/good-skill/SKILL.md: frontmatter is missing required key 'name'" \

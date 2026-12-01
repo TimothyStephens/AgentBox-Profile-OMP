@@ -4,11 +4,13 @@
 Reads nothing but this repository: no network, no `ab`, no OMP, no live
 profile. Every problem is printed as `path: problem` on stdout, one per line,
 in discovery order. Warnings are printed as `path: warning: problem`. Exit
-status is 1 if there is at least one error, 0 otherwise.
+status is 1 if there is at least one error or --root is not a directory, 2 on
+a usage error, 0 otherwise. --list-plugins prints one line per declared plugin
+instead of checking.
 
 The rules enforced here come from the vendored OMP docs in `reference/omp/`
 (at the commit in `reference/omp/SOURCE_COMMIT`) and from the fixed contract
-agentbox has with a profile. Each check names its source in a comment.
+agentbox has with a profile. Each check names its source in its docstring.
 
 Frontmatter is parsed by the small parser below rather than PyYAML, so the
 check behaves identically on every machine and needs no dependencies. It
@@ -53,12 +55,8 @@ ALLOWED_TOP_LEVEL = {
     "seed",
     ".git",
     ".gitignore",
-    # Gitignored scratch directory: EGM artifacts (.dev/docs, see AGENTS.md)
-    # and show-me's HTML files (.dev/show-me). Allowed at the top level so a
-    # run that produced artifacts is not failed for it, as in the Claude
-    # profile repo. .dev/ is skipped by the symlink and size rules because it
-    # is gitignored and never deployed, but the secret-name rule still applies
-    # inside it.
+    # Gitignored scratch for EGM artifacts and show-me's HTML files. Never deployed, so exempt from the
+    # symlink and size rules, but not from the secret-name rule.
     ".dev",
 }
 
@@ -67,24 +65,13 @@ ALLOWED_TOP_LEVEL = {
 # validation requires this shape.
 SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
-# The one plain file skills/ may hold directly: it keeps the directory in git when the profile has no skills
-# of its own (the shared ones come from the agentbox-skills plugin). skills/ must still exist, because agentbox
-# mounts it read-only over the agent's skill path; without the mount that path is writable per-project state,
-# where one session could leave a skill for every later one. No agent loads a dotfile there as a skill.
+# The one plain file skills/ may hold directly, keeping it in git when empty. skills/ must exist: agentbox mounts
+# it read-only over the skill path, which is otherwise writable state one session could leave a skill in.
 SKILLS_PLACEHOLDER = ".gitkeep"
 
-# Frontmatter keys documented for a skill, normalized to camelCase.
-#
-# reference/omp/skills.md, "`SKILL.md` frontmatter" lists the OMP skill type's
-# supported fields: name, description, globs, alwaysApply, hide,
-# disableModelInvocation (normalized from kebab-case `disable-model-invocation`)
-# and `enabled: false`. license, allowed-tools and model come from the Claude
-# Code / Agent Skills frontmatter that OMP's claude-dialect providers read.
-#
-# An unknown key is a warning, not an error: conventional scanners (the native
-# `.omp` provider included) preserve extra keys as unknown metadata, so a typo
-# is silently ignored at runtime rather than rejected. Only Agent Plugins
-# packages validate against a closed field set, and this profile is not one.
+# Skill frontmatter keys, camelCased: reference/omp/skills.md, "`SKILL.md` frontmatter", plus license,
+# allowed-tools and model from the Claude Code / Agent Skills frontmatter OMP's claude-dialect providers read.
+# An unknown key only warns: OMP's scanners keep extra keys as metadata, so a typo is ignored, not rejected.
 KNOWN_SKILL_KEYS = {
     "name",
     "description",
@@ -99,8 +86,7 @@ KNOWN_SKILL_KEYS = {
 }
 
 # The directories agentbox mounts onto an OMP discovery path. They hold only
-# loadable items, and all but skills/ are optional (same rule as the Claude
-# profile repo).
+# loadable items, and all but skills/ are optional.
 LOAD_DIRECTORIES = ("skills", "rules", "prompts", "agents", "commands")
 
 # Documentation that must not sit in a load directory, at any depth.
@@ -125,7 +111,7 @@ PLUGIN_SECTIONS = {"plugin": ("id", "marketplace", "source", "ref"),
                    "npm": ("name", "version"),
                    "repo": ("name", "url", "ref", "extension_dir")}
 PLUGIN_REQUIRED = {"plugin": PLUGIN_SECTIONS["plugin"], "npm": PLUGIN_SECTIONS["npm"], "repo": ("name", "url", "ref")}
-# Which instructions fetch: a URL in ENV, LABEL or a comment-like ARG downloads nothing.
+# TODO: nothing reads FETCHING_VERBS (check_containerfile_rules hard-codes RUN/ADD); delete it. See docs/TODO.md.
 FETCHING_VERBS = ("RUN", "ADD")
 
 # reference/omp/rulebook-matching-pipeline.md, §6 `interruptMode`.
@@ -192,8 +178,8 @@ _SHA256 = re.compile(r"\b[0-9a-f]{64}\b")
 _VERIFY = re.compile(r"\bsha256sum\s+(?:-[a-z]*c[a-z]*|--check)\b|\bshasum\s+-a\s*256\s+(?:-[a-z]*c[a-z]*|--check)\b")
 _FETCH_TOOL = re.compile(r"\b(?:curl|wget)\b")
 _PIPE_TO_SHELL = re.compile(r"\b(?:curl|wget)\b[^;&]*\|\s*(?:sudo\s+)?(?:ba|da|z|k)?sh\b")
-# Installs from a registry no digest in this file covers. apt-get/apt/apk are allowed: they verify the
-# distribution's signed index, which the base image already trusts (docs/decisions.md, 30 Nov 2026).
+# Installs from a registry no digest in this file covers; apt-get/apt/apk pass (they verify a signed index).
+# See docs/decisions.md, "2026-11-30: `check` holds the Containerfile, plugins.toml, seeds and secret names to the launcher's rules".
 _PACKAGE_INSTALLS = (
     (re.compile(r"\bnpm\s+(?:install|i|add)\b[^;&|]*\s(?:-g|--global)\b"), "npm install -g"),
     (re.compile(r"\b(?:npx|bunx|pnpx)\b"), "npx"),
@@ -992,9 +978,8 @@ def check_plugins(root: Path, rep: Report) -> None:
 
 
 def check_containerfile(root: Path, rep: Report) -> None:
-    """The agentbox contract: start `ARG BASE` then `FROM ${BASE}` (ab passes
-    the current agentbox-omp tag), no USER/ENTRYPOINT/CMD, and every download
-    checksum-verified."""
+    """The optional Containerfile against the agentbox contract (check_containerfile_rules, with ab passing
+    the current agentbox-omp tag as BASE)."""
     path = root / "Containerfile"
     rel = "Containerfile"
     if not path.is_file():
@@ -1006,9 +991,9 @@ def check_containerfile(root: Path, rep: Report) -> None:
 def check_hygiene(root: Path, rep: Report) -> None:
     """No symlinks (they would not survive a read-only mount and
     can escape the profile) and nothing over 1 MB in tracked paths; a name
-    matching .env*, *.pem, *.key or id_*, or a secrets/ directory, is an error
-    anywhere, .dev/ included; .dev/ is otherwise skipped, because it is
-    gitignored and never deployed."""
+    matching SECRET_PATTERNS, or named secrets, is an error anywhere, .dev/
+    included; .dev/ is otherwise skipped, because it is gitignored and never
+    deployed."""
     dev_dir = root / ".dev"
 
     for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
@@ -1016,8 +1001,6 @@ def check_hygiene(root: Path, rep: Report) -> None:
         if here == root:
             dirnames[:] = [d for d in dirnames if d != ".git"]
         dirnames.sort()
-        # os.walk(followlinks=False) does not descend into symlinked
-        # directories, so reporting one is enough.
         in_dev = here == dev_dir or dev_dir in here.parents
         for name in dirnames:
             entry = here / name
@@ -1027,6 +1010,7 @@ def check_hygiene(root: Path, rep: Report) -> None:
                 continue
             if entry == dev_dir or in_dev:
                 continue
+            # os.walk(followlinks=False) never descends into it, so this one report covers its contents.
             if entry.is_symlink():
                 rep.error(rel_of(root, entry), "symlink (the profile is mounted read-only; keep real directories)")
         for name in sorted(filenames):
