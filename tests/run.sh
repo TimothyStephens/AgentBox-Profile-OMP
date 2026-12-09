@@ -798,12 +798,15 @@ exit_code_case "shared: build.sh status fails when plugins.toml does not parse â
 
 REPO_ROOT="$REPO_DIR"; PROFILE_NAME=omp; PROFILE_VAR=AGENTBOX_OMP_PROFILE
 deploy_case() { exit_code_case "$@"; }
+OWN_SCRATCH="$WORK"   # this script's own scratch dir: the shared EXIT trap removes it and nothing else
 # BEGIN shared deploy cases: identical in the three profile repos' tests/run.sh (a case below compares them).
 # deploy and install are host only, so each case runs this repo's build.sh in a scratch copy that is its own
 # git repository with a bare origin, a live profile under a scratch config dir, the host guards pointed
 # away from this sandbox, and (for install) a stand-in agentbox that logs its arguments.
 SCRATCH_ROOT="$(mktemp -d)"
-trap 'rm -rf "$SCRATCH_ROOT" "${WORK:-}" "${TMP:-}"' EXIT
+trap 'rm -rf "$SCRATCH_ROOT" "$OWN_SCRATCH"' EXIT
+deploy_case "shared: the EXIT trap removes only the directories this run made â€” pass" 0 "" \
+	bash -c '[[ "$1" == *"rm -rf \"\$SCRATCH_ROOT\" \"\$OWN_SCRATCH\""* && -d "$2" && -d "$3" ]]' _ "$(trap -p EXIT)" "$SCRATCH_ROOT" "$OWN_SCRATCH"
 sgit() { git -c user.name=t -c user.email=t@t.invalid -c init.defaultBranch=main -c advice.detachedHead=false "$@" >/dev/null 2>&1; }
 # scratch NAME -> DIR with DIR/repo (a committed copy of this repo, pushed to DIR/origin.git) and DIR/cfg
 scratch() {
