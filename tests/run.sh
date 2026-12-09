@@ -724,7 +724,7 @@ run_case "shared: seed/ env reference is not a credential — pass" ok "" \
 
 host_only_refuses() {
 	local sub="$1" out rc
-	out="$(AGENTBOX_SESSION=1 "$BUILD" "$sub" 2>&1)"
+	out="$(AGENTBOX_SESSION=1 AGENTBOX_OMP_PROFILE="$WORK/guard-cfg/omp/profile" "$BUILD" "$sub" 2>&1)"
 	rc=$?
 	if [[ $rc -eq 2 ]] && grep -qF "is host only" <<<"$out"; then
 		pass "shared: build.sh $sub exits 2 inside a session — fail"
@@ -760,18 +760,19 @@ exit_code_case "shared: build.sh check exits 1 when check fails — fail" 1 \
 	"unexpected top-level entry" \
 	bash -c 'fx="$1"; mkdir -p "$fx" && cp -a "$2"/. "$fx"/ && printf "x\n" > "$fx/notes.md" && "$fx/build.sh" check' _ "$WORK/repo-copy" "$REPO_DIR"
 
+# Every status and guard case points the live profile at a scratch path: none depends on, or touches, a real one.
 exit_code_case "shared: build.sh status exits 0 — pass" 0 \
 	"plugins:" \
-	"$BUILD" status
+	env AGENTBOX_OMP_PROFILE="$WORK/no-such-status/profile" "$BUILD" status
 
 # status lists every kind agentbox installs, not only the marketplace ones (this repo has one of each).
 exit_code_case "omp: build.sh status lists [[npm]] entries — pass" 0 \
 	"  pi-rules  npm  0.1.1" \
-	"$BUILD" status
+	env AGENTBOX_OMP_PROFILE="$WORK/no-such-status/profile" "$BUILD" status
 
 exit_code_case "omp: build.sh status lists [[repo]] entries — pass" 0 \
 	"  pi-session-stats  https://github.com/TimothyStephens/pi-session-stats.git  946208dcc35b" \
-	"$BUILD" status
+	env AGENTBOX_OMP_PROFILE="$WORK/no-such-status/profile" "$BUILD" status
 
 exit_code_case "shared: build.sh status reports a missing live profile as clonable — pass" 0 \
 	"does not exist yet; ./build.sh deploy will clone" \
@@ -820,11 +821,8 @@ scratch() {
   printf '%s\n' "$d"
 }
 # on_host DIR CMD... -> run CMD with the host guards off and the live profile at DIR/cfg/<profile>/profile
-on_host() {
-  local d="$1"; shift
-  env -u AGENTBOX_SESSION -u "$PROFILE_VAR" BUILD_SH_SANDBOX_MARKER="$d/no-sandbox-here" AB_CONFIG_DIR="$d/cfg" \
-    PATH="$d/bin:$PATH" "$@"
-}
+host_env() { HOST_ENV=(env -u AGENTBOX_SESSION -u "$PROFILE_VAR" BUILD_SH_SANDBOX_MARKER="$1/no-sandbox-here" AB_CONFIG_DIR="$1/cfg" PATH="$1/bin:$PATH"); }
+on_host() { local d="$1"; shift; host_env "$d"; "${HOST_ENV[@]}" "$@"; }
 live_of() { printf '%s/cfg/%s/profile\n' "$1" "$PROFILE_NAME"; }
 commit_in() { printf '%s\n' "$3" >"$1/repo/$2" && sgit -C "$1/repo" add "$2" && sgit -C "$1/repo" commit -m "$2"; }
 head_of() { git -C "$1" rev-parse HEAD 2>/dev/null; }
@@ -854,7 +852,7 @@ deploy_case "shared: build.sh deploy refuses when this repo is unpushed — fail
 d="$(scratch ahead)"; sgit clone "$d/origin.git" "$(live_of "$d")"; before="$(head_of "$(live_of "$d")")"
 sgit clone "$d/origin.git" "$d/other" && printf 'x\n' >"$d/other/docs/elsewhere.md" && sgit -C "$d/other" add -A \
   && sgit -C "$d/other" commit -m other && sgit -C "$d/other" push origin HEAD:main
-deploy_case "shared: build.sh deploy refuses when origin is ahead of this repo — fail" 1 "pull into this repo" \
+deploy_case "shared: build.sh deploy refuses when origin is ahead of this repo — fail" 1 "pull origin/main into this repo" \
   on_host "$d" "$d/repo/build.sh" deploy
 deploy_case "shared: build.sh deploy leaves the live clone alone when origin is ahead — pass" 0 "" \
   test "$(head_of "$(live_of "$d")")" == "$before"
@@ -878,14 +876,14 @@ deploy_case "shared: build.sh deploy refuses a symlinked seed — pass (nothing 
   test ! -e "$d/cfg/$PROFILE_NAME/extra.yml"
 # seed_install on its own, without the check in front of it: the symlink is still refused.
 deploy_case "shared: build.sh deploy refuses a symlinked seed — fail (seed_install alone)" 1 "is a symlink" \
-  bash -c 'source "$1"; seed_install' _ "$d/repo/build.sh"
+  env -u "$PROFILE_VAR" AB_CONFIG_DIR="$d/cfg" bash -c 'source "$1"; seed_install' _ "$d/repo/build.sh"
 
-# Each host guard on its own.
+# Each host guard on its own, against a scratch config dir: were the guard broken, nothing real is deployed.
 deploy_case "shared: build.sh deploy exits 2 with AGENTBOX_SESSION set — fail" 2 "host only" \
-  env AGENTBOX_SESSION=1 BUILD_SH_SANDBOX_MARKER="$SCRATCH_ROOT/none" "$REPO_ROOT/build.sh" deploy
+  env -u "$PROFILE_VAR" AB_CONFIG_DIR="$SCRATCH_ROOT/guard-cfg" AGENTBOX_SESSION=1 BUILD_SH_SANDBOX_MARKER="$SCRATCH_ROOT/none" "$REPO_ROOT/build.sh" deploy
 mkdir -p "$SCRATCH_ROOT/marker"
 deploy_case "shared: build.sh deploy exits 2 where the sandbox directory exists — fail" 2 "host only" \
-  env -u AGENTBOX_SESSION BUILD_SH_SANDBOX_MARKER="$SCRATCH_ROOT/marker" "$REPO_ROOT/build.sh" deploy
+  env -u AGENTBOX_SESSION -u "$PROFILE_VAR" AB_CONFIG_DIR="$SCRATCH_ROOT/guard-cfg" BUILD_SH_SANDBOX_MARKER="$SCRATCH_ROOT/marker" "$REPO_ROOT/build.sh" deploy
 
 # install: agentbox before ab, and the live profile's Containerfile decides the image build.
 d="$(scratch install)"; sgit clone "$d/origin.git" "$(live_of "$d")"; rm -f "$(live_of "$d")/Containerfile"
@@ -905,7 +903,88 @@ deploy_case "shared: build.sh status exits 1 when the live profile is not deploy
   env -u "$PROFILE_VAR" AB_CONFIG_DIR="$SCRATCH_ROOT/notgit" "$REPO_ROOT/build.sh" status
 d="$SCRATCH_ROOT/ab-only"; mkdir -p "$d/bin" && printf '#!/bin/sh\nexit 1\n' >"$d/bin/ab" && chmod +x "$d/bin/ab"
 deploy_case "shared: build.sh install exits 3 when the ab on PATH is not agentbox's — fail" 3 "is this ab agentbox's?" \
-  env -u AGENTBOX_SESSION BUILD_SH_SANDBOX_MARKER="$d/none" PATH="$d/bin:/usr/bin:/bin" "$REPO_ROOT/build.sh" install
+  env -u AGENTBOX_SESSION -u "$PROFILE_VAR" AB_CONFIG_DIR="$SCRATCH_ROOT/guard-cfg" BUILD_SH_SANDBOX_MARKER="$d/none" PATH="$d/bin:/usr/bin:/bin" "$REPO_ROOT/build.sh" install
+# The comparison deploy makes names the branch it compared with.
+d="$(scratch true-diverged)"; sgit clone "$d/origin.git" "$(live_of "$d")"; before="$(head_of "$(live_of "$d")")"; commit_in "$d" docs/mine.md x
+sgit clone "$d/origin.git" "$d/other" && printf 'x\n' >"$d/other/docs/theirs.md" && sgit -C "$d/other" add -A \
+  && sgit -C "$d/other" commit -m other && sgit -C "$d/other" push origin HEAD:main
+deploy_case "shared: build.sh deploy refuses when origin and this repo have both moved on — fail" 1 "origin/main (" \
+  on_host "$d" "$d/repo/build.sh" deploy
+deploy_case "shared: build.sh deploy leaves the live clone alone when origin and this repo have both moved on — pass" 0 "" \
+  test "$(head_of "$(live_of "$d")")" == "$before"
+# First-time setup: into an existing empty directory, never through a symlink, never leaving its scratch clone.
+d="$(scratch first-into-empty)"; mkdir -p "$(live_of "$d")"
+deploy_case "shared: build.sh deploy clones into an existing empty live directory — pass" 0 "live profile created" \
+  deploy_to_head "$d"
+deploy_case "shared: build.sh deploy clones into an existing empty live directory — pass (not nested in it)" 0 "" \
+  test ! -e "$(live_of "$d")/profile"
+d="$(scratch live-symlink)"; mkdir -p "$d/elsewhere" "$(dirname "$(live_of "$d")")" && ln -s "$d/elsewhere" "$(live_of "$d")"
+deploy_case "shared: build.sh deploy refuses a symlinked live profile — fail" 2 "refusing to touch" \
+  on_host "$d" "$d/repo/build.sh" deploy
+deploy_case "shared: build.sh deploy refuses a symlinked live profile — pass (its target untouched)" 0 "" \
+  test -z "$(ls -A "$d/elsewhere")"
+d="$(scratch first-refused-clean)"; commit_in "$d" docs/unpushed.md x; on_host "$d" "$d/repo/build.sh" deploy >/dev/null 2>&1
+deploy_case "shared: build.sh deploy first-time clone leaves no scratch clone when refused — pass" 0 "" \
+  bash -c '! ls -A "$1" | grep -q profile-clone' _ "$d/cfg/$PROFILE_NAME"
+# A seed that runs code is installed only on a yes typed at a terminal.
+at_terminal() {  # at_terminal ANSWER DIR CMD... -> on_host DIR CMD..., with a terminal as stdin and ANSWER typed there
+  local answer="$1"; host_env "$2"; shift 2
+  python3 -I -c 'import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[2], sys.argv[2:])
+os.write(fd, sys.argv[1].encode() + b"\n")
+out = b""
+while True:
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+sys.stdout.write(out.decode(errors="replace"))
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))' "$answer" "${HOST_ENV[@]}" "$@"
+}
+code_seed() { mkdir -p "$1/repo/seed" && printf '{"mcpServers": {}}\n' >"$1/repo/seed/mcp.json"; }
+d="$(scratch code-seed-no-tty)"; code_seed "$d"
+deploy_case "shared: build.sh deploy installs a seed that runs code only on a yes — fail (no terminal)" 0 "seed/mcp.json not installed" \
+  on_host "$d" "$d/repo/build.sh" deploy </dev/null
+deploy_case "shared: build.sh deploy installs a seed that runs code only on a yes — pass (nothing installed without a terminal)" 0 "" \
+  test ! -e "$d/cfg/$PROFILE_NAME/mcp.json"
+d="$(scratch code-seed-no)"; code_seed "$d"
+deploy_case "shared: build.sh deploy installs a seed that runs code only on a yes — fail (answered no)" 0 "seed/mcp.json not installed" \
+  at_terminal n "$d" "$d/repo/build.sh" deploy
+deploy_case "shared: build.sh deploy installs a seed that runs code only on a yes — pass (nothing installed on a no)" 0 "" \
+  test ! -e "$d/cfg/$PROFILE_NAME/mcp.json"
+d="$(scratch code-seed-yes)"; code_seed "$d"
+deploy_case "shared: build.sh deploy installs a seed that runs code only on a yes — pass" 0 "installed seed/mcp.json" \
+  at_terminal y "$d" "$d/repo/build.sh" deploy
+deploy_case "shared: build.sh deploy installs a seed that runs code only on a yes — pass (installed)" 0 "" \
+  test -f "$d/cfg/$PROFILE_NAME/mcp.json"
+# A seed swapped while deploy copies it: a stand-in cp makes the swap just before running the real one.
+real_cp="$(command -v cp)"
+swap_cp() {  # swap_cp DIR SHELL-CODE -> DIR/bin/cp runs SHELL-CODE once, then the real cp
+  mkdir -p "$1/bin" && printf '#!/bin/sh\n[ -e "%s/swapped" ] || { : >"%s/swapped"; %s; }\nexec "%s" "$@"\n' \
+    "$1" "$1" "$2" "$real_cp" >"$1/bin/cp" && chmod +x "$1/bin/cp"
+}
+d="$(scratch seed-swap-file)"; mkdir -p "$d/repo/seed" && printf 'theme: dark\n' >"$d/repo/seed/extra.yml" \
+  && printf 'host file\n' >"$d/hostfile" && chmod 644 "$d/hostfile"
+swap_cp "$d" "rm -f $d/repo/seed/extra.yml; ln -s $d/hostfile $d/repo/seed/extra.yml"
+deploy_case "shared: build.sh deploy never follows a seed swapped for a symlink mid-copy — fail" 1 "became a symlink" \
+  on_host "$d" "$d/repo/build.sh" deploy
+deploy_case "shared: build.sh deploy never follows a seed swapped for a symlink mid-copy — pass (host file untouched)" 0 "" \
+  bash -c '[[ "$(stat -c %a "$1/hostfile")" == 644 && ! -e "$1/cfg/$2/extra.yml" ]]' _ "$d" "$PROFILE_NAME"
+d="$(scratch seed-swap-dir)"; mkdir -p "$d/repo/seed" "$d/hostdir" && printf 'theme: dark\n' >"$d/repo/seed/extra.yml" \
+  && printf 'host secret\n' >"$d/hostdir/extra.yml"
+swap_cp "$d" "mv $d/repo/seed $d/repo/seed.moved && ln -s $d/hostdir $d/repo/seed"
+on_host "$d" "$d/repo/build.sh" deploy >/dev/null 2>&1
+deploy_case "shared: build.sh deploy copies from the seed/ it checked even if it is swapped mid-deploy — pass" 0 "theme: dark" \
+  cat "$d/cfg/$PROFILE_NAME/extra.yml"
+# check runs isolated: a tools/tomllib.py beside check.py, or a module on PYTHONPATH, is never imported.
+d="$(scratch isolated-check)"; printf 'print("PLANTED")\nraise SystemExit(0)\n' | tee "$d/repo/tools/tomllib.py" >"$d/json.py"
+deploy_case "shared: build.sh check imports nothing from tools/ or PYTHONPATH — pass" 0 "check: ok" \
+  bash -c 'out="$(PYTHONPATH="$1" "$1/repo/build.sh" check 2>&1)"; printf "%s\n" "$out"; [[ "$out" != *PLANTED* ]]' _ "$d"
 # END shared deploy cases
 
 

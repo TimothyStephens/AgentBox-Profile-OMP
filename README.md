@@ -120,7 +120,11 @@ live profile is left untouched in both cases. If the live directory exists but i
 of this repo with the same `origin`, or has commits this repo lacks (diverged), it refuses with
 exit 2 and prints the one-time migration: move it aside to `profile.pre-repo`, then `git clone`
 this repo in its place. A missing seed is installed from `seed/` (never over an existing one, never
-through a symlink) and each one installed is named.
+through a symlink) and each one installed is named. A seed that makes sessions run a program
+(`mcp.json`, Pi's `settings.json`) is shown first and installed only on a yes typed at a terminal;
+without one, deploy skips it and says how to copy it by hand. Deploy's exit status is 1 when origin
+and this repo differ (it names the branch it compared with) and 2 when it refuses outright (inside a
+sandbox, uncommitted changes, a live profile that is not a clean clone).
 
 `install` runs `agentbox profile install omp`, then `agentbox image build omp` if the
 *live* profile has a `Containerfile` (that is the file agentbox builds). It looks for `agentbox`

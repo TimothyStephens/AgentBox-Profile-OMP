@@ -1,5 +1,31 @@
 # Decisions
 
+## 2026-12-09: deploy asks before installing a seed that runs code
+
+- What: `./build.sh deploy` installs `seed/mcp.json` (OMP's MCP servers) or `seed/settings.json` (Pi's
+  packages, extensions and shell commands) only after showing it at a terminal and getting a yes. With no
+  terminal, or on a no, it skips that seed, says so and still succeeds; `status` shows the seed as not live
+  yet. The copy is made from inside the `seed/` directory deploy checked, under umask 077, and a copy that
+  arrives as a symlink is removed before any chmod.
+- Why: `seed/` is gitignored and writable from a session, and `check` scans seeds for credentials only, so a
+  session could plant an `mcp.json` that every later session starts. A person now stands between a session's
+  write and the host-side install.
+- Rejected: refusing code seeds outright (staging host config through `seed/` is legitimate); an environment
+  variable that pre-approves them (set once, it would approve whatever a session plants later); committing
+  `seed/` so deploy installs only HEAD's seeds (seeds are host-local by choice, see `.gitignore`).
+
+## 2026-12-09: `check` reads a Containerfile heredoc as the builder does, and fails closed
+
+- What: the body of a `RUN`/`COPY`/`ADD` heredoc is appended to its RUN for the RUN rules, and each body line
+  is also checked on its own as if it were an instruction; a blank line inside a continuation no longer ends
+  the instruction. A `COPY`/`ADD` from the build context fails, as the launcher fails it.
+- Why: line-by-line parsing let a heredoc script or a line after a blank continuation run unchecked.
+  Checking body lines on their own as well means a marker `check` takes for a heredoc by mistake (quoted
+  text, say) cannot hide the instructions after it.
+- Rejected: refusing heredocs (the launcher itself suggests `COPY <<EOF`); a full shell parser (the
+  standard library has none; the fail-closed reading costs only a false error on a `COPY` heredoc whose
+  content starts with an instruction word).
+
 ## 2026-11-30: the hard rules reach task subagents; the docs say what is mounted where
 
 - What: `rules/working-rules.md` (`alwaysApply: true`) carries the hard rules of AGENTS.md, which OMP task
@@ -61,7 +87,9 @@
     an origin ahead of this repo moved the live profile to an unchecked commit.
   - Seeds: a symlink in `seed/` is refused rather than followed, nothing is copied over a symlink, and
     each seed installed is named. `seed/` is gitignored and writable from a session, so the `check` in
-    front of `deploy` now covers it too.
+    front of `deploy` now scans it too, but only for credentials and the launcher's seed rules: it does
+    not stop a planted seed that runs code (see "2026-12-09: deploy asks before installing a seed that
+    runs code").
   - The live path honours `AB_CONFIG_DIR`, as the launcher does (the per-profile variable still wins).
   - `install` builds when the *live* profile has a `Containerfile` (the file agentbox builds).
   - `agentbox` is tried before `ab` (ApacheBench installs an `ab`), and messages name the binary.

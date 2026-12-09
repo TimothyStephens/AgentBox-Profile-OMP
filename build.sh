@@ -3,11 +3,14 @@
 #
 #   ./build.sh check     offline validation of this repo          (anywhere)
 #   ./build.sh status    live profile vs this repo, plugin pins   (anywhere)
-#   ./build.sh deploy    check, then clone or fast-forward the live profile to this repo's HEAD; install missing seeds (host only)
+#   ./build.sh deploy    check, then clone or fast-forward the live profile to this repo's HEAD; install missing seeds,
+#                        asking first at a terminal for one that runs code (host only)
 #   ./build.sh install   agentbox profile install + agentbox image build (host only)
 #   ./build.sh all       deploy, then install; stop on failure    (host only)
 #
-# Exit status: 0 ok, 1 check failed, 2 refused (wrong place / usage), 3 agentbox cannot do it.
+# Exit status: 0 ok; 1 failed (check failed; deploy: origin and this repo differ, or seed/ holds a symlink; status:
+#   the live profile is not deployable, or plugins.toml does not parse); 2 refused (inside a sandbox, uncommitted
+#   changes, a live profile that is not a clean clone of this repo, usage); 3 agentbox cannot do it.
 
 set -uo pipefail
 
@@ -135,10 +138,11 @@ live_is_clean_clone() {
 
 # The live clone, after a clone or a fetch from its origin, must be able to reach exactly this repo's HEAD,
 # and that HEAD must be what origin has: deploy installs what was checked here and nothing else. $3 is the
-# commit origin has (the live clone's HEAD right after a clone, its upstream after a fetch). Prints why not.
-# Takes paths as arguments so tests can run it against scratch repositories.
+# commit origin has (the live clone's HEAD right after a clone, its upstream after a fetch), $4 the branch it is
+# on, such as origin/main (messages name it). Prints why not. Takes paths as arguments so tests can run it against
+# scratch repositories.
 origin_matches_repo() {
-  local live="$1" repo="$2" theirs="$3" ours
+  local live="$1" repo="$2" theirs="$3" theirs_name="${4:-origin}" ours branch
   ours="$(git -C "$repo" rev-parse --verify -q HEAD 2>/dev/null)"
   if [[ -z "$ours" ]]; then
     warn "build.sh deploy: cannot read HEAD of $repo"
@@ -149,15 +153,16 @@ origin_matches_repo() {
     return 1
   fi
   [[ "$theirs" == "$ours" ]] && return 0
+  branch="$(git -C "$repo" symbolic-ref -q --short HEAD 2>/dev/null || echo 'detached HEAD')"
   if git -C "$live" merge-base --is-ancestor "$ours" "$theirs" 2>/dev/null; then
-    warn "build.sh deploy: origin is at ${theirs:0:12}, ahead of this repo (${ours:0:12});"
-    warn "  pull into this repo, run ./build.sh check, then deploy (the live profile was not changed)."
+    warn "build.sh deploy: $theirs_name is at ${theirs:0:12}, ahead of this repo ($branch at ${ours:0:12});"
+    warn "  pull $theirs_name into this repo, run ./build.sh check, then deploy (the live profile was not changed)."
   elif git -C "$repo" merge-base --is-ancestor "$theirs" "$ours" 2>/dev/null; then
-    warn "build.sh deploy: origin is at ${theirs:0:12} but this repo is at ${ours:0:12};"
-    warn "  push this repo first (the live profile was not changed)."
+    warn "build.sh deploy: $theirs_name is at ${theirs:0:12} but this repo ($branch) is at ${ours:0:12};"
+    warn "  push this repo first, to $theirs_name, which deploy compares with (the live profile was not changed)."
   else
-    warn "build.sh deploy: origin (${theirs:0:12}) and this repo (${ours:0:12}) have diverged;"
-    warn "  reconcile them here, push, then deploy (the live profile was not changed)."
+    warn "build.sh deploy: $theirs_name (${theirs:0:12}) and this repo ($branch at ${ours:0:12}) have diverged;"
+    warn "  reconcile them here, push to $theirs_name, then deploy (the live profile was not changed)."
   fi
   return 1
 }
@@ -270,27 +275,66 @@ seed_report() {
   done
 }
 
+# Seeds that make every session start a program: OMP's mcp.json (MCP servers) and Pi's settings.json (packages,
+# extensions, shell commands). seed/ is writable from a session, so deploy installs one only when the person
+# running it has seen it and said yes. See docs/decisions.md, "2026-12-09: deploy asks before installing a seed
+# that runs code".
+CODE_SEEDS="mcp.json settings.json"
+
+# confirm_code_seed NAME (run inside seed/) -> 0 only if the user, at a terminal, was shown NAME and answered yes.
+confirm_code_seed() {
+  local n="$1" answer
+  if [[ ! -t 0 ]]; then
+    warn "build.sh deploy: seed/$n can make every session run a program; with no terminal to ask at, it is not"
+    warn "  installed. Read it, then copy it yourself: cp $SEED_DIR/$n $(seed_dst)/$n"
+    return 1
+  fi
+  say "seed/$n can make every session run a program, and seed/ is writable from a session. It holds:"
+  cat -v -- "$n" | sed 's/^/    /'
+  read -r -p "Install seed/$n as $(seed_dst)/$n? [y/N] " answer || return 1
+  [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]]
+}
+
 # deploy: install each seed/<name> whose live copy is missing. Never over an existing one -- it may hold a
 # change made on the host -- and status says when the two differ. seed/ is gitignored and writable from a
-# session, so it is checked with the rest before deploy gets here, and a symlink is refused rather than
-# followed (it would copy whatever host file it points at into a directory sessions read).
+# session, so it is checked with the rest before deploy gets here, a symlink is refused rather than followed
+# (it would copy whatever host file it points at into a directory sessions read), and a seed that runs code
+# needs a yes (confirm_code_seed). A declined seed is reported and skipped; deploy still succeeds.
 seed_install() {
-  [[ -d "$SEED_DIR" && ! -L "$SEED_DIR" ]] || { [[ ! -L "$SEED_DIR" ]] || { warn "build.sh deploy: seed/ is a symlink; refusing"; return 1; }; return 0; }
-  local dst f n
+  if [[ -L "$SEED_DIR" ]]; then
+    warn "build.sh deploy: seed/ is a symlink; refusing"
+    return 1
+  fi
+  [[ -d "$SEED_DIR" ]] || return 0
+  local dst
   dst="$(seed_dst)"
-  for f in "$SEED_DIR"/*; do
-    if [[ -L "$f" ]]; then
-      warn "build.sh deploy: seed/$(basename -- "$f") is a symlink; refusing to install it (keep a real file there)"
-      return 1
-    fi
-    [[ -f "$f" ]] || continue
-    n="$(basename -- "$f")"
-    [[ -e "$dst/$n" || -L "$dst/$n" ]] && continue
-    mkdir -p -- "$dst" || return 1
-    cp -P -- "$f" "$dst/$n" && chmod 600 -- "$dst/$n" || return 1
-    say "deploy: installed seed/$n -> $dst/$n"
-  done
-  return 0
+  # From inside seed/, in a subshell: names then resolve in the directory checked here, even if seed/ is
+  # swapped for a link while deploy runs.
+  (
+    cd -P -- "$SEED_DIR" 2>/dev/null && [[ "$(pwd -P)" == "$(cd -P -- "$REPO" && pwd -P)/seed" ]] \
+      || { warn "build.sh deploy: seed/ is not this repo's own directory; refusing"; exit 1; }
+    for n in *; do
+      if [[ -L "$n" ]]; then
+        warn "build.sh deploy: seed/$n is a symlink; refusing to install it (keep a real file there)"
+        exit 1
+      fi
+      [[ -f "$n" ]] || continue
+      [[ -e "$dst/$n" || -L "$dst/$n" ]] && continue
+      if [[ " $CODE_SEEDS " == *" $n "* ]] && ! confirm_code_seed "$n"; then
+        warn "build.sh deploy: seed/$n not installed"
+        continue
+      fi
+      mkdir -p -- "$dst" && (umask 077 && cp -P -- "$n" "$dst/$n") || exit 1
+      # A seed swapped for a link after the test above arrives as a link: chmod must not follow it.
+      if [[ -L "$dst/$n" ]]; then
+        rm -f -- "$dst/$n"
+        warn "build.sh deploy: seed/$n became a symlink while it was copied; refusing"
+        exit 1
+      fi
+      chmod 600 -- "$dst/$n" || exit 1
+      say "deploy: installed seed/$n -> $dst/$n"
+    done
+  )
 }
 
 deploy_seeds() {
@@ -316,7 +360,8 @@ bootstrap_live() {
     return 1
   fi
   theirs="$(git -C "$tmp/profile" rev-parse --verify -q HEAD 2>/dev/null)"
-  if ! origin_matches_repo "$tmp/profile" "$REPO" "$theirs"; then
+  if ! origin_matches_repo "$tmp/profile" "$REPO" "$theirs" \
+      "origin/$(git -C "$tmp/profile" symbolic-ref -q --short HEAD 2>/dev/null || echo HEAD)"; then
     rm -rf -- "$tmp"
     return 1
   fi
@@ -347,7 +392,8 @@ cmd_deploy() {
   git -C "$LIVE" fetch -q origin || return 1
   local theirs ours
   theirs="$(git -C "$LIVE" rev-parse --verify -q '@{upstream}' 2>/dev/null)"
-  origin_matches_repo "$LIVE" "$REPO" "$theirs" || return 1
+  origin_matches_repo "$LIVE" "$REPO" "$theirs" \
+    "$(git -C "$LIVE" rev-parse --abbrev-ref '@{upstream}' 2>/dev/null || echo origin)" || return 1
   ours="$(git -C "$REPO" rev-parse HEAD)"
   git -C "$LIVE" merge -q --ff-only "$ours" || return 1
   say "deploy: live profile is now at $(git -C "$LIVE" rev-parse --short HEAD)"
@@ -396,7 +442,7 @@ cmd_all() {
 }
 
 usage() {
-  sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 # tests/run.sh sources this file to call the functions above directly; only a direct run dispatches.
