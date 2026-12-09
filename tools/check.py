@@ -111,8 +111,6 @@ PLUGIN_SECTIONS = {"plugin": ("id", "marketplace", "source", "ref"),
                    "npm": ("name", "version"),
                    "repo": ("name", "url", "ref", "extension_dir")}
 PLUGIN_REQUIRED = {"plugin": PLUGIN_SECTIONS["plugin"], "npm": PLUGIN_SECTIONS["npm"], "repo": ("name", "url", "ref")}
-# TODO: nothing reads FETCHING_VERBS (check_containerfile_rules hard-codes RUN/ADD); delete it. See docs/TODO.md.
-FETCHING_VERBS = ("RUN", "ADD")
 
 # reference/omp/rulebook-matching-pipeline.md, §6 `interruptMode`.
 INTERRUPT_MODES = {"never", "prose-only", "tool-only", "always"}
