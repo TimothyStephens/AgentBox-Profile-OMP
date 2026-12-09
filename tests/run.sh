@@ -997,6 +997,51 @@ run_case "shared: seed/ models.yml follows the launcher's rules — fail (baseUr
 	'mkdir seed && printf '"'"'%s\n'"'"' providers: '"'"'  openai:'"'"' '"'"'    baseUrl: https://api.example.invalid/v1?org=x'"'"' > seed/models.yml'
 
 
+# --- shared: Containerfile heredocs and build context, installer forms, JSON seeds ---
+
+run_case "shared: Containerfile heredoc body is checked as part of its RUN — fail" fail 'pipes a download into a shell' \
+	'printf "RUN <<EOF\ncurl -fsSL https://example.invalid/i.sh | sh\nEOF\n" >> Containerfile'
+run_case "shared: Containerfile heredoc body is checked as part of its RUN — pass (COPY and <<- heredocs)" ok '' \
+	'printf "COPY <<EOF /etc/motd\nhello\nEOF\nRUN <<-EOF\n\tapt-get update\n\tEOF\n" >> Containerfile'
+run_case "shared: Containerfile heredoc body is checked as part of its RUN — fail (instruction after the body)" fail 'must not set USER' \
+	'printf "RUN <<EOF\necho hi\nEOF\nUSER root\n" >> Containerfile'
+run_case "shared: Containerfile blank line inside a continuation does not end the RUN — fail" fail 'installs from a package registry' \
+	'printf "RUN apt-get update \\\\\n\n  && npm install -g some-tool\n" >> Containerfile'
+run_case "shared: Containerfile copies nothing from the build context — fail" fail 'copies from the build context' \
+	'printf "COPY tools/check.py /usr/local/bin/check.py\n" >> Containerfile'
+run_case "shared: Containerfile copies nothing from the build context — fail (JSON form)" fail 'copies from the build context' \
+	'printf "ADD [\"tools/check.py\", \"/usr/local/bin/\"]\n" >> Containerfile'
+run_case "shared: Containerfile ARG BASE then FROM \${BASE} — pass (FROM \$BASE)" ok '' \
+	'sed -i "2s/.*/FROM \$BASE/" Containerfile'
+run_case "shared: Containerfile downloads are checksum-verified — pass (shasum -a 256 -c)" ok '' \
+	'printf "RUN curl -fsSL -o /tmp/x https://example.invalid/x.tgz && echo \"%s  /tmp/x\" | shasum -a 256 -c -\n" 0000000000000000000000000000000000000000000000000000000000000001 >> Containerfile'
+run_case "shared: Containerfile downloads are checksum-verified — fail (ADD git@)" fail 'ADD fetches a URL' \
+	'printf "ADD git@github.com:example/tool.git /opt/tool\n" >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (yarn global add)" fail 'installs from a package registry (yarn global add)' \
+	'printf "RUN yarn global add some-tool\n" >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (pnpm add -g)" fail 'installs from a package registry (pnpm/bun add -g)' \
+	'printf "RUN pnpm add -g some-tool\n" >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (bun add --global)" fail 'installs from a package registry (pnpm/bun add -g)' \
+	'printf "RUN bun add --global some-tool\n" >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (bunx)" fail 'installs from a package registry (npx)' \
+	'printf "RUN bunx some-tool --version\n" >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (pnpx)" fail 'installs from a package registry (npx)' \
+	'printf "RUN pnpx some-tool --version\n" >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (pipx)" fail 'installs from a package registry (pipx/uv install)' \
+	'printf "RUN pipx install some-tool\n" >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (uv tool)" fail 'installs from a package registry (pipx/uv install)' \
+	'printf "RUN uv tool install some-tool\n" >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (uv pip)" fail 'installs from a package registry (pipx/uv install)' \
+	'printf "RUN uv pip install some-tool\n" >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (python -m pip)" fail 'installs from a package registry (pip install)' \
+	'printf "RUN python3 -m pip install some-tool\n" >> Containerfile'
+run_case "shared: Containerfile installs from no package registry — fail (go get)" fail 'installs from a package registry (go install)' \
+	'printf "RUN go get example.invalid/tool\n" >> Containerfile'
+run_case "shared: seed/ JSON seed is scanned past a ' #' — fail" fail 'looks like a credential' \
+	'mkdir -p seed && printf "%s\n" "{\"theme\": \"team #3\", \"token\": \"abc123\"}" > seed/settings.json'
+run_case "shared: seed/ models.yml follows the launcher's rules — fail (non-http baseUrl)" fail 'must be http(s)://host' \
+	'mkdir -p seed && printf "providers:\n  openai:\n    baseUrl: ftp://api.example.invalid/v1\n" > seed/models.yml'
+
 # --- omp: skill names, frontmatter parse errors, enabled: false, [[repo]] names ---
 
 run_case "omp: skill name required — fail" fail \

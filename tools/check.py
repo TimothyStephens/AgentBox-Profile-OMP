@@ -128,6 +128,7 @@ AGENTS_MD_WARN_LINES = 150
 # Report classes accept. The rules are agentbox's own, so `check` fails where the launcher would.
 
 import fnmatch as _fnmatch
+import json as _json
 from urllib.parse import urlsplit as _urlsplit
 
 # agentbox's mounts.MASK_FILES: the names a session masks, so a file of that name reads as empty there and is a
@@ -145,32 +146,80 @@ def secret_pattern(name: str) -> str | None:
 
 # --- Containerfile -----------------------------------------------------------
 
+# A heredoc marker, `<<EOF`, `<<-EOF`, `<<"EOF"`; `<<<` (a here-string) is not one.
+_HEREDOC = re.compile(r"""(?<!<)<<(?!<)(-?)(["']?)([A-Za-z_][A-Za-z0-9_]*)\2""")
+
+
 def containerfile_instructions(text: str) -> list[tuple[int, str]]:
-    """(1-based start line, instruction) with continuations joined. A comment line is dropped wherever it is,
-    inside a continuation too, as the builders and the launcher (profile.py _directives) drop it: text in one
-    must not count as a checksum verification that never runs."""
+    """(1-based start line, instruction) with continuations joined. A comment line is dropped wherever it is, inside
+    a continuation too, and so is a blank line, as the builders drop them: text in a comment must not count as a
+    checksum verification that never runs, and a blank line must not split one RUN into two.
+
+    The body of a RUN, COPY or ADD heredoc (`RUN <<EOF` ... `EOF`) is appended to a RUN as `; line`, so the RUN
+    rules see the script, and each body line is also returned on its own, never joined to the next, so a line
+    taken for a heredoc body by mistake is still checked as an instruction."""
     out: list[tuple[int, str]] = []
     buf: list[str] = []
     start = 0
+    heredoc: tuple[int | None, list[tuple[bool, str]]] | None = None
     for number, raw in enumerate(text.splitlines(), start=1):
+        if heredoc is not None:
+            run_index, words = heredoc
+            strip_tabs, word = words[0]
+            if (raw.lstrip("\t") if strip_tabs else raw) == word:
+                words.pop(0)
+                if not words:
+                    heredoc = None
+                continue
+            if raw.strip() and not raw.lstrip().startswith("#"):
+                if run_index is not None:
+                    line_no, ins = out[run_index]
+                    out[run_index] = (line_no, f"{ins} ; {raw.strip()}")
+                out.append((number, raw.strip()))
+            continue
         if raw.lstrip().startswith("#"):
             continue
         line = raw.rstrip()
+        if not line.strip():
+            continue
         if not buf:
-            if not line.strip():
-                continue
             start = number
         if line.endswith("\\"):
             buf.append(line[:-1].strip())
             continue
         buf.append(line.strip())
         joined = " ".join(p for p in buf if p).strip()
-        if joined:
-            out.append((start, joined))
         buf = []
+        if not joined:
+            continue
+        out.append((start, joined))
+        verb = joined.split(None, 1)[0].upper()
+        if verb in ("RUN", "COPY", "ADD"):
+            words = [(m.group(1) == "-", m.group(3)) for m in _HEREDOC.finditer(joined)]
+            if words:
+                heredoc = (len(out) - 1 if verb == "RUN" else None, words)
     if buf and " ".join(buf).strip():
         out.append((start, " ".join(p for p in buf if p).strip()))
     return out
+
+
+def context_sources(verb: str, rest: str) -> list[str]:
+    """The launcher's profile.py _local_sources: the build-context sources of a COPY/ADD instruction (`rest` is
+    what follows the verb); [] for a heredoc, a `--from=` copy, or an ADD of URLs."""
+    parts = rest.split()
+    flags = [p for p in parts if p.startswith("--")]
+    args = [p for p in parts if not p.startswith("--")]
+    if verb == "COPY" and any(f.startswith("--from=") for f in flags):
+        return []
+    if args and args[0].startswith("["):
+        try:
+            args = _json.loads(rest[rest.index("["):])
+        except ValueError:
+            return [rest]
+    srcs = [a for a in args[:-1] if not str(a).startswith("<<")]
+    if verb == "ADD":
+        srcs = [a for a in srcs if not str(a).startswith(("https://", "http://", "git@"))]
+    return srcs
 
 
 _URL = re.compile(r"""(?:https?|ftp)://[^\s'"`;)|&<>]+""")
@@ -196,8 +245,8 @@ _FROM = re.compile(r"FROM\s+(?:\$\{BASE\}|\$BASE)(?:\s+(?:AS|as)\s+\S+)?")
 
 def check_containerfile_rules(text: str, rel: str, rep, tag: str) -> None:
     """The launcher's contract (profile.py check_user_containerfile, userimage.verify) and this repo's own:
-    `ARG BASE`, then the one FROM, of ${BASE}; no USER, ENTRYPOINT, CMD or PATH; and every download pinned by a
-    sha256 that `sha256sum -c` checks."""
+    `ARG BASE`, then the one FROM, of ${BASE}; no USER, ENTRYPOINT, CMD or PATH; no COPY/ADD from the build
+    context; and every download pinned by a sha256 that `sha256sum -c` checks."""
     instructions = containerfile_instructions(text)
     if not instructions:
         rep.error(rel, "has no instructions")
@@ -226,6 +275,10 @@ def check_containerfile_rules(text: str, rel: str, rep, tag: str) -> None:
                                "PATH differs from its base, so install into /usr/local instead")
             for match in re.finditer(r"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)(?:=|\s+)\S*(?:https?|ftp)://", rest):
                 url_vars.add(match.group(1))
+        if verb in ("ADD", "COPY") and context_sources(verb, rest):
+            rep.error(rel, f"line {number}: {verb} copies from the build context, which the launcher refuses (an "
+                           "edit to the copied file would never reach the built image); put the content in a "
+                           "heredoc (COPY <<EOF) or install it in a RUN")
         if verb in ("ADD", "COPY") and re.search(r"(?:^|\s)--from[=\s]", rest):
             rep.error(rel, f"line {number}: {verb} --from pulls another image, which no checksum here pins")
         if verb == "ADD" and (_URL.search(rest) or re.search(r"\bgit@", rest)):
@@ -313,7 +366,8 @@ def _strip_comment(line: str) -> str:
 def check_seed_text(name: str, text: str, rel: str, rep) -> None:
     """Seeds are keyless: they are mounted or copied into every session, where the agent can read them."""
     for n, raw in enumerate(text.splitlines(), 1):
-        line = _strip_comment(raw)
+        # JSON has no comments: a ` #` there is text, and cutting at it would hide the rest of the line.
+        line = raw if name.endswith(".json") else _strip_comment(raw)
         for m in CREDENTIAL_PAIR.finditer(line):
             key, value = m.group("key"), m.group("value").strip("\"'")
             if name == "models.yml" and key.lower() == "apikey":
