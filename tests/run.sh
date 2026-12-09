@@ -771,7 +771,7 @@ exit_code_case "omp: build.sh status lists [[npm]] entries — pass" 0 \
 	env AGENTBOX_OMP_PROFILE="$WORK/no-such-status/profile" "$BUILD" status
 
 exit_code_case "omp: build.sh status lists [[repo]] entries — pass" 0 \
-	"  pi-session-stats  https://github.com/TimothyStephens/pi-session-stats.git  946208dcc35b" \
+	"  pi-session-stats  https://github.com/TimothyStephens/pi-session-stats.git  e5499ab1c5c3" \
 	env AGENTBOX_OMP_PROFILE="$WORK/no-such-status/profile" "$BUILD" status
 
 exit_code_case "shared: build.sh status reports a missing live profile as clonable — pass" 0 \

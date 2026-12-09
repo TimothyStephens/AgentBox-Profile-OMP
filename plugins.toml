@@ -73,7 +73,7 @@ ref = "464db031e7dd1b9a79803ac8ea45f55c7c20c5bc"
 id = "agentbox@agentbox-skills"
 marketplace = "agentbox-skills"
 source = "TimothyStephens/AgentBox-Skills"
-ref = "ddbb8801ad400b3f047f7ce0cc56162a6d2cb45c"
+ref = "637186b99a8f4ed0aff4a9ea349b91db52efa04b"
 
 # --- npm packages ----------------------------------------------------------------------------------
 #
@@ -120,12 +120,12 @@ version = "0.1.1"              # unchanged since omp-env
 [[repo]]
 name = "pi-session-stats"
 url = "https://github.com/TimothyStephens/pi-session-stats.git"
-ref = "946208dcc35b0534cb73dc52db2f06e8ea4db65b"
+ref = "e5499ab1c5c304da35546437cbcc99fddca648d1"
 
 [[repo]]
 name = "pi-content-audit"
 url = "https://github.com/TimothyStephens/pi-content-audit.git"
-ref = "5eb0b5a8b51423de728e6dbc284832662cfce08d"
+ref = "1be9391b939f281734525f76b82c9610ea32d62d"
 
 
 
