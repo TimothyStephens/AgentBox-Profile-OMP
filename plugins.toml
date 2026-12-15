@@ -73,7 +73,7 @@ ref = "464db031e7dd1b9a79803ac8ea45f55c7c20c5bc"
 id = "agentbox@agentbox-skills"
 marketplace = "agentbox-skills"
 source = "TimothyStephens/AgentBox-Skills"
-ref = "637186b99a8f4ed0aff4a9ea349b91db52efa04b"
+ref = "4d81360bddcf639afbc0fa133db8b1d2f7f8ee53"
 
 # --- npm packages ----------------------------------------------------------------------------------
 #

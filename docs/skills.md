@@ -72,6 +72,7 @@ them there, never by copying one back into `skills/`.
 | `full-review` | a read-only, comprehensive code review of a branch, range, PR or the whole repo | no |
 | `handoff` | a dated handoff note at the end of a session, for the next one's `learn-repo` | no |
 | `characterization-tests` | pin the current behaviour of untested code before changing it | no |
+| `building-a-pod` | compose, Containerfile and container-app rules; what a session and `ab deploy` enforce | yes |
 | `systematic-debugging` | root-cause a bug or failure before fixing it | yes |
 | `verification-before-completion` | run the checks before claiming work is done | yes |
 | `test-driven-development` | write the test first | yes |
